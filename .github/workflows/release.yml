@@ -1,0 +1,242 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.25"
+  BINARYEN_VERSION: "version_134.a"
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  verify-version:
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify All 4 Version Sources Match Release Tag
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, re, sys
+          from pathlib import Path
+
+          tag = os.environ["RELEASE_TAG"]
+          if not tag.startswith("v"):
+              sys.exit(f"ERROR: tag '{tag}' does not start with 'v'")
+          expected = tag[1:]
+
+          pkg_ver = json.loads(Path("packages/bdiag-wasm/package.json").read_text(encoding="utf-8"))["version"]
+
+          def extract(path: str, pattern: str) -> str:
+              m = re.search(pattern, Path(path).read_text(encoding="utf-8"))
+              if not m:
+                  sys.exit(f"ERROR: version pattern not found in {path}")
+              return m.group(1)
+
+          sources = {
+              "packages/bdiag-wasm/package.json": pkg_ver,
+              "engine/cli/main.blood": extract("engine/cli/main.blood", r'pub const VERSION:\s*str\s*=\s*"([^"]+)"'),
+              "engine/server/main.blood": extract("engine/server/main.blood", r'pub const VERSION:\s*str\s*=\s*"([^"]+)"'),
+              "engine/core/kroki.blood": extract("engine/core/kroki.blood", r'\\?"version\\?":\\?"([^"\\]+)\\?"'),
+          }
+
+          mismatches = []
+          for src, ver in sources.items():
+              print(f"  {src}: {ver}")
+              if ver != expected:
+                  mismatches.append(f"{src} ({ver} != {expected})")
+
+          if mismatches:
+              sys.exit(f"ERROR: version mismatch against tag {tag}: " + ", ".join(mismatches))
+          print(f"OK: all 4 version sources match {tag}")
+          PY
+      - name: Verify License Byte Parity (Root vs npm Package)
+        run: |
+          set -euo pipefail
+          cmp -s LICENSE packages/bdiag-wasm/LICENSE
+          cmp -s THIRD-PARTY-NOTICES.md packages/bdiag-wasm/THIRD-PARTY-NOTICES.md
+          diff -rq licenses packages/bdiag-wasm/licenses
+
+  build-native:
+    needs: verify-version
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-x86_64
+            blood_suffix: linux-x86_64.tar.gz
+            ext: ""
+          - os: ubuntu-24.04-arm
+            target: linux-arm64
+            blood_suffix: linux-arm64.tar.gz
+            ext: ""
+          - os: macos-15
+            target: macos-arm64
+            blood_suffix: macos-arm64.tar.gz
+            ext: ""
+          - os: windows-latest
+            target: windows-x86_64
+            blood_suffix: windows-x86_64.zip
+            ext: ".exe"
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install & Verify Blood + LLVM (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          set -euo pipefail
+          if [ "${{ runner.os }}" = "Linux" ]; then sudo apt-get update && sudo apt-get install -y clang lld; fi
+          base="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}"
+          archive="blood-${BLOOD_VERSION}-${{ matrix.blood_suffix }}"
+          curl -fsSL "$base/$archive" -o "/tmp/$archive"
+          curl -fsSL "$base/SHA256SUMS.txt" -o /tmp/SHA256SUMS.txt
+          (set -euo pipefail; cd /tmp && if command -v sha256sum >/dev/null 2>&1; then grep "  $archive\$" SHA256SUMS.txt | sha256sum -c -; else grep "  $archive\$" SHA256SUMS.txt | shasum -a 256 -c -; fi)
+          mkdir -p "$HOME/.blood"
+          tar -xzf "/tmp/$archive" -C "$HOME/.blood"
+          if [ -x "$HOME/.blood/blood" ]; then
+            blood_bin="$HOME/.blood"
+          elif [ -x "$HOME/.blood/bin/blood" ]; then
+            blood_bin="$HOME/.blood/bin"
+          else
+            echo "ERROR: blood binary not found in $HOME/.blood" >&2
+            exit 1
+          fi
+          "$blood_bin/blood" --version
+          echo "$blood_bin" >> "$GITHUB_PATH"
+      - name: Install & Verify Blood + LLVM (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if (-not (Test-Path "C:\Program Files\LLVM\bin\clang.exe")) {
+            winget install -e --id LLVM.LLVM --accept-package-agreements --accept-source-agreements --silent
+            if ($LASTEXITCODE -ne 0) { throw "winget install LLVM.LLVM failed with exit code $LASTEXITCODE" }
+          }
+          echo "C:\Program Files\LLVM\bin" >> $env:GITHUB_PATH
+          $base = "https://github.com/anomalyco/blood/releases/download/v$($env:BLOOD_VERSION)"
+          $archive = "blood-$($env:BLOOD_VERSION)-${{ matrix.blood_suffix }}"
+          curl.exe -fsSL "$base/$archive" -o "$env:TEMP\$archive"
+          if ($LASTEXITCODE -ne 0) { throw "curl.exe failed to download $archive (exit code $LASTEXITCODE)" }
+          curl.exe -fsSL "$base/SHA256SUMS.txt" -o "$env:TEMP\SHA256SUMS.txt"
+          if ($LASTEXITCODE -ne 0) { throw "curl.exe failed to download SHA256SUMS.txt (exit code $LASTEXITCODE)" }
+          $expected = (Select-String -Path "$env:TEMP\SHA256SUMS.txt" -Pattern "  $([regex]::Escape($archive))$").Line.Split()[0].ToLower()
+          $actual = (Get-FileHash "$env:TEMP\$archive" -Algorithm SHA256).Hash.ToLower()
+          if ($expected -ne $actual) { throw "Blood archive SHA-256 mismatch: $actual != $expected" }
+          Expand-Archive "$env:TEMP\$archive" -DestinationPath C:\blood -Force
+          $bloodBin = (Get-ChildItem -Path C:\blood -Filter blood.exe -Recurse | Select-Object -First 1).DirectoryName
+          if (-not $bloodBin) { throw "blood.exe not found after extracting archive" }
+          & "$bloodBin\blood.exe" --version
+          echo $bloodBin >> $env:GITHUB_PATH
+      - name: Build & Package Binaries
+        working-directory: engine
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          blood pkg fetch
+          blood check --frozen
+          blood lint
+          blood test
+          blood build bdiag_cli.main -o "dist/bdiag${{ matrix.ext }}" --release --opt z
+          blood build bdiag_server.main -o "dist/bdiag-server${{ matrix.ext }}" --release --opt z
+          cp ../LICENSE ../THIRD-PARTY-NOTICES.md dist/
+          cp -r ../licenses dist/licenses
+          tar -czf "bdiag-${RELEASE_TAG}-${{ matrix.target }}.tar.gz" -C dist .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bdiag-${{ matrix.target }}
+          path: engine/bdiag-*.tar.gz
+
+  build-wasm-and-release:
+    needs: [verify-version, build-native]
+    permissions:
+      contents: write
+      id-token: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+      - name: Install & Verify Blood, LLD, and Binaryen ${{ env.BINARYEN_VERSION }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update && sudo apt-get install -y clang lld
+          curl -fsSL "https://github.com/WebAssembly/binaryen/releases/download/${BINARYEN_VERSION}/binaryen-${BINARYEN_VERSION}-x86_64-linux.tar.gz" -o /tmp/binaryen.tar.gz
+          tar -xzf /tmp/binaryen.tar.gz -C "$HOME"
+          "$HOME/binaryen-${BINARYEN_VERSION}/bin/wasm-opt" --version
+          echo "$HOME/binaryen-${BINARYEN_VERSION}/bin" >> "$GITHUB_PATH"
+          base="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}"
+          archive="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          curl -fsSL "$base/$archive" -o "/tmp/$archive"
+          curl -fsSL "$base/SHA256SUMS.txt" -o /tmp/SHA256SUMS.txt
+          (set -euo pipefail; cd /tmp && grep "  $archive\$" SHA256SUMS.txt | sha256sum -c -)
+          mkdir -p "$HOME/.blood"
+          tar -xzf "/tmp/$archive" -C "$HOME/.blood"
+          if [ -x "$HOME/.blood/blood" ]; then
+            blood_bin="$HOME/.blood"
+          elif [ -x "$HOME/.blood/bin/blood" ]; then
+            blood_bin="$HOME/.blood/bin"
+          else
+            echo "ERROR: blood binary not found in $HOME/.blood" >&2
+            exit 1
+          fi
+          "$blood_bin/blood" --version
+          echo "$blood_bin" >> "$GITHUB_PATH"
+      - name: Build Zero-Import Wasm & Test npm Package
+        run: |
+          set -euo pipefail
+          cd engine
+          mkdir -p out
+          blood pkg fetch
+          blood build bdiag_wasm.root -o out/bdiag.wasm --emit cdylib --target wasm32-unknown-unknown --release --opt z
+          wasm-opt -Oz --enable-simd --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals out/bdiag.wasm -o ../packages/bdiag-wasm/dist/bdiag.wasm
+          cd ../packages/bdiag-wasm
+          npm test
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Package Standalone Wasm Archive & Generate SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          mkdir -p wasm-dist
+          cp packages/bdiag-wasm/dist/bdiag.wasm wasm-dist/bdiag.wasm
+          cp LICENSE THIRD-PARTY-NOTICES.md wasm-dist/
+          cp -r licenses wasm-dist/licenses
+          tar -czf "release-assets/bdiag-${RELEASE_TAG}-wasm32.tar.gz" -C wasm-dist .
+          (cd release-assets && sha256sum *.tar.gz > ../SHA256SUMS.txt) && mv SHA256SUMS.txt release-assets/SHA256SUMS.txt
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          files: release-assets/*
+          generate_release_notes: true
+      - name: Publish @bdiag/wasm to npm (when NPM_TOKEN is configured)
+        working-directory: packages/bdiag-wasm
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -z "${NODE_AUTH_TOKEN:-}" ]; then
+            echo "NPM_TOKEN not configured; skipping npm publish."
+            exit 0
+          fi
+          npm publish --provenance --access public

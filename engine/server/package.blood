@@ -1,0 +1,10 @@
+Package {
+    name: "bdiag_server"
+    src: "."
+    entry: "bdiag_server.main"
+    deps: [
+        Dep { name: "bdiag_core", source: .Path { path: "../core" }, caps: [] }
+    ]
+    caps: [.Fs, .Net, .Stdio, .Env, .Clock, .Scheduler]
+    test_caps: []
+}

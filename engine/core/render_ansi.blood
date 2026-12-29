@@ -1,0 +1,630 @@
+﻿namespace bdiag_core.render_ansi
+
+// Terminal Unicode Box-Drawing Renderer directly from Scene IR (`caps: []`).
+// Uses UAX #11 East Asian Wide / combining-mark column widths, separates box-border masks
+// from edge strokes so Hangul/edge labels never truncate or collide with borders, draws
+// proper orthogonal edge corners, dashed/solid Sequence arrows, Pie bars, and 2D Math grids.
+
+@derive(Copy, Eq)
+priv enum BoxKind {
+    Cluster
+    Node
+}
+
+@derive(Copy, Eq)
+priv enum StrokeDash {
+    Solid
+    Dashed
+}
+
+priv fn clamp_u64(v: i32, lo: u64, hi: u64) -> u64 {
+    if v < lo.to_i32() { lo }
+    else if v.to_u64() > hi { hi }
+    else { v.to_u64() }
+}
+
+priv fn cp_term_width(cp: u32) -> u64 {
+    if cp < 32 || bdiag_core.font.is_zero_width_codepoint(cp) { 0 }
+    else if bdiag_core.font.is_wide_codepoint(cp) { 2 }
+    else { 1 }
+}
+
+priv fn str_term_width(s: str) -> u64 {
+    let w: u64 = 0
+    for cp in s.chars() {
+        if cp == 10 || cp == 13 { break }
+        w += cp_term_width(cp)
+    }
+    w
+}
+
+priv fn put_cell(mut grid: Vec<u32>, cols: u64, rows: u64, x: u64, y: u64, ch: u32) {
+    if x < cols && y < rows {
+        grid[y * cols + x] = ch
+    }
+}
+
+priv fn put_border_cell(mut grid: Vec<u32>, mut box_border: Vec<bool>, cols: u64, rows: u64, x: u64, y: u64, ch: u32) {
+    if x < cols && y < rows {
+        let idx = y * cols + x
+        grid[idx] = ch
+        box_border[idx] = true
+    }
+}
+
+priv fn draw_box(mut grid: Vec<u32>, mut box_border: Vec<bool>, cols: u64, rows: u64, x0: u64, y0: u64, x1: u64, y1: u64, kind: BoxKind) {
+    if x1 <= x0 || y1 <= y0 { return }
+    let rounded = kind == .Node
+    let tl: u32 = if rounded { 0x256D } else { 0x250C }
+    let tr: u32 = if rounded { 0x256E } else { 0x2510 }
+    let bl: u32 = if rounded { 0x2570 } else { 0x2514 }
+    let br: u32 = if rounded { 0x256F } else { 0x2518 }
+    let hz: u32 = 0x2500
+    let vt: u32 = 0x2502
+
+    if kind == .Node {
+        for y in (y0 + 1)..y1 {
+            if y >= rows { break }
+            for x in (x0 + 1)..x1 {
+                if x >= cols { break }
+                let idx = y * cols + x
+                grid[idx] = 32
+                box_border[idx] = false
+            }
+        }
+    }
+
+    put_border_cell(mut grid, mut box_border, cols, rows, x0, y0, tl)
+    put_border_cell(mut grid, mut box_border, cols, rows, x1, y0, tr)
+    put_border_cell(mut grid, mut box_border, cols, rows, x0, y1, bl)
+    put_border_cell(mut grid, mut box_border, cols, rows, x1, y1, br)
+    for x in (x0 + 1)..x1 {
+        put_border_cell(mut grid, mut box_border, cols, rows, x, y0, hz)
+        put_border_cell(mut grid, mut box_border, cols, rows, x, y1, hz)
+    }
+    for y in (y0 + 1)..y1 {
+        put_border_cell(mut grid, mut box_border, cols, rows, x0, y, vt)
+        put_border_cell(mut grid, mut box_border, cols, rows, x1, y, vt)
+    }
+}
+
+priv fn hits_box_border(box_border: [bool], cols: u64, rows: u64, x0: u64, y: u64, width: u64) -> bool {
+    if y >= rows { return true }
+    let end_x = if x0 + width < cols { x0 + width } else { cols }
+    for x in x0..end_x {
+        if box_border[y * cols + x] { return true }
+    }
+    false
+}
+
+/// Write text inside a Node box interior `[x0, max_x)` without stopping on edge lines
+priv fn draw_node_text(mut grid: Vec<u32>, cols: u64, rows: u64, x0: u64, y: u64, max_x: u64, text: str) {
+    if y >= rows { return }
+    let limit = if max_x < cols { max_x } else { cols }
+    let cx = x0
+    for cp in text.chars() {
+        if cp == 10 || cp == 13 { break }
+        let cw = cp_term_width(cp)
+        if cw == 0 { continue }
+        if cx + cw > limit { break }
+        if cw == 2 {
+            put_cell(mut grid, cols, rows, cx, y, cp)
+            put_cell(mut grid, cols, rows, cx + 1, y, 0)
+            cx += 2
+        } else {
+            put_cell(mut grid, cols, rows, cx, y, cp)
+            cx += 1
+        }
+    }
+}
+
+/// Write external text (edge labels, sequence messages, titles) overwriting edge lines cleanly while never destroying box borders
+priv fn draw_free_text(mut grid: Vec<u32>, box_border: [bool], cols: u64, rows: u64, x0: u64, y: u64, max_x: u64, text: str) {
+    if y >= rows { return }
+    let limit = if max_x < cols { max_x } else { cols }
+    let cx = x0
+    for cp in text.chars() {
+        if cp == 10 || cp == 13 { break }
+        let cw = cp_term_width(cp)
+        if cw == 0 { continue }
+        if cx + cw > limit { break }
+        if cw == 2 {
+            if box_border[y * cols + cx] || box_border[y * cols + cx + 1] { break }
+            if grid[y * cols + cx] == 0 && cx > 0 { put_cell(mut grid, cols, rows, cx - 1, y, 32) }
+            put_cell(mut grid, cols, rows, cx, y, cp)
+            put_cell(mut grid, cols, rows, cx + 1, y, 0)
+            cx += 2
+        } else {
+            if box_border[y * cols + cx] { break }
+            if grid[y * cols + cx] == 0 && cx > 0 { put_cell(mut grid, cols, rows, cx - 1, y, 32) }
+            put_cell(mut grid, cols, rows, cx, y, cp)
+            cx += 1
+        }
+    }
+}
+
+priv fn draw_line_seg(mut grid: Vec<u32>, cols: u64, rows: u64, ax: u64, ay: u64, bx: u64, by: u64, dash: StrokeDash) {
+    if ay == by {
+        let lo = if ax < bx { ax } else { bx }
+        let hi = if ax < bx { bx } else { ax }
+        let ch: u32 = if dash == .Dashed { 0x2504 } else { 0x2500 }
+        for x in lo..=hi {
+            if x < cols && ay < rows && (grid[ay * cols + x] == 32 || grid[ay * cols + x] == 0x2502) {
+                put_cell(mut grid, cols, rows, x, ay, ch)
+            }
+        }
+    } else if ax == bx {
+        let lo = if ay < by { ay } else { by }
+        let hi = if ay < by { by } else { ay }
+        for y in lo..=hi {
+            if ax < cols && y < rows && grid[y * cols + ax] == 32 {
+                put_cell(mut grid, cols, rows, ax, y, 0x2502)
+            }
+        }
+    }
+}
+
+priv fn next_path_is_arrowhead(sc: bdiag_core.scene.Scene, next_idx: u64, tip_x: f32, tip_y: f32) -> bool {
+    if next_idx >= sc.nodes.len() { return false }
+    match sc.nodes[next_idx] {
+        .Path(p) => {
+            if p.cmds.is_empty() { return false }
+            match p.cmds[0] {
+                .MoveTo(px, py) => {
+                    bdiag_core.math_det.abs_f32(px - tip_x) <= 12.0 && bdiag_core.math_det.abs_f32(py - tip_y) <= 12.0
+                }
+                _ => false
+            }
+        }
+        _ => false
+    }
+}
+
+priv fn corner_glyph(ax0: u64, ay0: u64, cx: u64, cy: u64, bx1: u64, by1: u64) -> Option<u32> {
+    let has_left = ax0 < cx || bx1 < cx
+    let has_right = ax0 > cx || bx1 > cx
+    let has_up = ay0 < cy || by1 < cy
+    let has_down = ay0 > cy || by1 > cy
+    if has_right && has_down { .Some(0x250C) }       // ┌
+    else if has_left && has_down { .Some(0x2510) }   // ┐
+    else if has_right && has_up { .Some(0x2514) }    // └
+    else if has_left && has_up { .Some(0x2518) }     // ┘
+    else { .None }
+}
+
+priv fn grid_to_trimmed_str(grid: [u32], cols: u64, rows: u64) -> str {
+    let row_strs: Vec<str> = Vec.with_capacity(rows)
+    let first_non_empty: Option<u64> = .None
+    let last_non_empty: u64 = 0
+    for y in 0..rows {
+        let last_non_ws: u64 = 0
+        for x in 0..cols {
+            let ch = grid[y * cols + x]
+            if ch != 32 { last_non_ws = x + 1 }
+        }
+        let line = ""
+        for x in 0..last_non_ws {
+            let ch = grid[y * cols + x]
+            if ch != 0 {
+                line.push(bdiag_core.font.codepoint_to_str(ch))
+            }
+        }
+        if !line.is_empty() {
+            if first_non_empty is .None { first_non_empty = .Some(y) }
+            last_non_empty = y
+        }
+        row_strs.push(move line)
+    }
+    match first_non_empty {
+        .None => "\n"
+        .Some(first_y) => {
+            let out = ""
+            for y in first_y..=last_non_empty {
+                out.push(row_strs[y])
+                out.push("\n")
+            }
+            out
+        }
+    }
+}
+
+/// Detect special layouts (Math, Pie) so ANSI output is crisp and faithful instead of garbled boxes
+priv fn is_math_scene(sc: bdiag_core.scene.Scene) -> bool {
+    sc.meta.len() == 1 && sc.meta[0].id == "math_box"
+}
+
+priv fn is_pie_scene(sc: bdiag_core.scene.Scene) -> bool {
+    sc.meta.len() >= 1 && sc.meta[0].id == "pie_chart"
+}
+
+priv fn parse_pie_pct(s: str) -> u64 {
+    let n = s.len()
+    let pct_pos: Option<u64> = .None
+    for i in 0..n {
+        if s.byte(i) == 37 { pct_pos = .Some(i) } // '%'
+    }
+    match pct_pos {
+        .Some(pp) => {
+            let start = pp
+            loop {
+                if start == 0 { break }
+                let b = s.byte(start - 1)
+                if b >= 48 && b <= 57 { start -= 1; continue }
+                break
+            }
+            if start < pp {
+                let val: u64 = 0
+                for j in start..pp {
+                    val = val * 10 + (s.byte(j) - 48).to_u64()
+                }
+                if val > 100 { 100 } else { val }
+            } else { 0 }
+        }
+        .None => 0
+    }
+}
+
+/// 2D character-grid LaTeX Math renderer preserving fractions, vinculums, scripts, and left-to-right order
+priv fn render_math_ansi(sc: bdiag_core.scene.Scene) -> str {
+    let cell_w: f32 = 8.0
+    let cell_h: f32 = 11.0
+    let need_cols = bdiag_core.math_det.ceil_i32(sc.width / cell_w) + 6
+    let need_rows = bdiag_core.math_det.ceil_i32(sc.height / cell_h) + 4
+    let cols = clamp_u64(need_cols, 16, 320)
+    let rows = clamp_u64(need_rows, 4, 80)
+    let grid: Vec<u32> = Vec.filled(cols * rows, 32)
+
+    // 1. Draw horizontal rules (fraction bars and radical vinculums) as `─`
+    for ni in 0..sc.nodes.len() {
+        match sc.nodes[ni] {
+            .Path(p) => {
+                if p.cmds.is_empty() { continue }
+                let min_x: f32 = 1e9
+                let min_y: f32 = 1e9
+                let max_x: f32 = -1e9
+                let max_y: f32 = -1e9
+                for ci in 0..p.cmds.len() {
+                    match p.cmds[ci] {
+                        .MoveTo(px, py) => {
+                            if px < min_x { min_x = px }
+                            if py < min_y { min_y = py }
+                            if px > max_x { max_x = px }
+                            if py > max_y { max_y = py }
+                        }
+                        .LineTo(px, py) => {
+                            if px < min_x { min_x = px }
+                            if py < min_y { min_y = py }
+                            if px > max_x { max_x = px }
+                            if py > max_y { max_y = py }
+                        }
+                        _ => {}
+                    }
+                }
+                if max_x - min_x >= 4.0 && max_y - min_y <= 5.0 {
+                    let ry = clamp_u64(bdiag_core.math_det.safe_to_i32(bdiag_core.math_det.round_f32(((min_y + max_y) * 0.5) / cell_h)), 0, rows - 1)
+                    let rx0 = clamp_u64(bdiag_core.math_det.safe_to_i32(bdiag_core.math_det.round_f32(min_x / cell_w)), 0, cols - 1)
+                    let rx1 = clamp_u64(bdiag_core.math_det.safe_to_i32(bdiag_core.math_det.round_f32(max_x / cell_w)), rx0, cols - 1)
+                    for x in rx0..=rx1 {
+                        put_cell(mut grid, cols, rows, x, ry, 0x2500)
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // 2. Collect GlyphRuns and sort left-to-right by origin_x (so √ always precedes radicand!)
+    let run_idxs: Vec<u64> = []
+    let run_xs: Vec<f32> = []
+    for ni in 0..sc.nodes.len() {
+        match sc.nodes[ni] {
+            .GlyphRun(run) => {
+                run_idxs.push(ni)
+                run_xs.push(run.origin_x)
+            }
+            _ => {}
+        }
+    }
+    let nr = run_idxs.len()
+    for i in 1..nr {
+        let key_idx = run_idxs[i]
+        let key_x = run_xs[i]
+        let j = i
+        loop {
+            if j == 0 || run_xs[j - 1] <= key_x { break }
+            run_idxs[j] = run_idxs[j - 1]
+            run_xs[j] = run_xs[j - 1]
+            j -= 1
+            continue
+        }
+        run_idxs[j] = key_idx
+        run_xs[j] = key_x
+    }
+
+    for ri in 0..nr {
+        match sc.nodes[run_idxs[ri]] {
+            .GlyphRun(run) => {
+                let vis_y = run.origin_y - run.size_pt * 0.28
+                let gy = clamp_u64(bdiag_core.math_det.safe_to_i32(bdiag_core.math_det.round_f32(vis_y / cell_h)), 0, rows - 1)
+                let gx = clamp_u64(bdiag_core.math_det.safe_to_i32(bdiag_core.math_det.round_f32(run.origin_x / cell_w)), 0, cols - 1)
+                let cx = gx
+                loop {
+                    if cx >= cols { break }
+                    let cur = grid[gy * cols + cx]
+                    if cur == 32 || cur == 0x2500 { break }
+                    cx += 1
+                    continue
+                }
+                for cp in run.text.chars() {
+                    if cp == 10 || cp == 13 { break }
+                    let cw = cp_term_width(cp)
+                    if cw == 0 { continue }
+                    if cx + cw > cols { break }
+                    if cw == 2 {
+                        put_cell(mut grid, cols, rows, cx, gy, cp)
+                        put_cell(mut grid, cols, rows, cx + 1, gy, 0)
+                        cx += 2
+                    } else {
+                        put_cell(mut grid, cols, rows, cx, gy, cp)
+                        cx += 1
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    grid_to_trimmed_str(grid.view_of(), cols, rows)
+}
+
+pub fn render_ansi(sc: bdiag_core.scene.Scene) -> str {
+    // 1. 2D character-grid LaTeX Math renderer
+    if is_math_scene(sc) {
+        return render_math_ansi(sc)
+    }
+
+    // 2. Clean Pie Chart proportional Unicode bar + legend rendering
+    if is_pie_scene(sc) {
+        let out = ""
+        for ni in 0..sc.nodes.len() {
+            match sc.nodes[ni] {
+                .GlyphRun(run) => {
+                    if run.bold {
+                        out.push(run.text)
+                        out.push("\n")
+                    } else {
+                        let pct = parse_pie_pct(run.text)
+                        let bar_w: u64 = 20
+                        let filled = (pct * bar_w + 50) / 100
+                        out.push("  ")
+                        for k in 0..bar_w {
+                            out.push(if k < filled { "█" } else { "░" })
+                        }
+                        out.push("  ")
+                        out.push(run.text)
+                        out.push("\n")
+                    }
+                }
+                _ => {}
+            }
+        }
+        return out
+    }
+
+    // 3. General 2D Box-Drawing Canvas (Flowchart, Sequence, State, Class, ER, Gantt)
+    // Use 6.0 px/col so Hangul 2-col text always fits comfortably inside boxes.
+    let cell_w: f32 = 6.0
+    let cell_h: f32 = 16.0
+    let need_cols = bdiag_core.math_det.ceil_i32(sc.width / cell_w) + 6
+    let need_rows = bdiag_core.math_det.ceil_i32(sc.height / cell_h) + 4
+    let cols = clamp_u64(need_cols, 32, 640)
+    let rows = clamp_u64(need_rows, 8, 160)
+
+    let grid: Vec<u32> = Vec.filled(cols * rows, 32)
+    let box_border: Vec<bool> = Vec.filled(cols * rows, false)
+
+    let has_meta_edges = for i in 0..sc.meta.len() {
+        if sc.meta[i].role == .Edge { break true }
+    } else { false }
+
+    // Draw orthogonal 2-point path strokes (Sequence lifelines & solid/dashed arrows, Gantt dividers)
+    let seq_arrows: Vec<(u64, u64, u64, f32)> = []
+    for ni in 0..sc.nodes.len() {
+        match sc.nodes[ni] {
+            .Path(p) => {
+                if p.fill is .None && p.stroke is .Some(_) && p.cmds.len() == 2 {
+                    match (p.cmds[0], p.cmds[1]) {
+                        (.MoveTo(x0, y0), .LineTo(x1, y1)) => {
+                            let ax = clamp_u64(bdiag_core.math_det.safe_to_i32(bdiag_core.math_det.round_f32(x0 / cell_w)), 0, cols - 1)
+                            let ay = clamp_u64(bdiag_core.math_det.safe_to_i32(bdiag_core.math_det.round_f32(y0 / cell_h)), 0, rows - 1)
+                            let bx = clamp_u64(bdiag_core.math_det.safe_to_i32(bdiag_core.math_det.round_f32(x1 / cell_w)), 0, cols - 1)
+                            let by = clamp_u64(bdiag_core.math_det.safe_to_i32(bdiag_core.math_det.round_f32(y1 / cell_h)), 0, rows - 1)
+                            let dash: StrokeDash = if p.stroke_style.dash_array.is_empty() { .Solid } else { .Dashed }
+                            draw_line_seg(mut grid, cols, rows, ax, ay, bx, by, dash)
+                            if ay == by && ax != bx {
+                                if next_path_is_arrowhead(sc, ni + 1, x1, y1) {
+                                    put_cell(mut grid, cols, rows, bx, by, if bx > ax { 0x25B6 } else { 0x25C0 })
+                                }
+                                if !has_meta_edges {
+                                    let lo = if ax < bx { ax } else { bx }
+                                    let hi = if ax < bx { bx } else { ax }
+                                    seq_arrows.push((lo, hi, ay, y0))
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Draw Clusters first (marking Cluster border cells in box_border)
+    for i in 0..sc.meta.len() {
+        let m = sc.meta[i]
+        if m.role != .Cluster { continue }
+        let r = m.world_bbox
+        let x0 = clamp_u64(bdiag_core.math_det.safe_to_i32(bdiag_core.math_det.round_f32(r.x / cell_w)), 0, cols - 3)
+        let y0 = clamp_u64(bdiag_core.math_det.safe_to_i32(bdiag_core.math_det.round_f32(r.y / cell_h)), 0, rows - 3)
+        let x1 = clamp_u64(bdiag_core.math_det.safe_to_i32(bdiag_core.math_det.round_f32((r.x + r.w) / cell_w)), x0 + 2, cols - 1)
+        let y1 = clamp_u64(bdiag_core.math_det.safe_to_i32(bdiag_core.math_det.round_f32((r.y + r.h) / cell_h)), y0 + 2, rows - 1)
+        draw_box(mut grid, mut box_border, cols, rows, x0, y0, x1, y1, .Cluster)
+    }
+
+    // Draw Edges with proper corner glyphs (`┌`, `┐`, `└`, `┘`); edge cells are NOT marked in box_border
+    for i in 0..sc.meta.len() {
+        let m = sc.meta[i]
+        if m.role != .Edge { continue }
+        let gsegs: Vec<(u64, u64, u64, u64)> = []
+        for si in 0..m.edge_segs.len() {
+            let sg = m.edge_segs[si]
+            let ax = clamp_u64(bdiag_core.math_det.safe_to_i32(bdiag_core.math_det.round_f32(sg.x0 / cell_w)), 0, cols - 1)
+            let ay = clamp_u64(bdiag_core.math_det.safe_to_i32(bdiag_core.math_det.round_f32(sg.y0 / cell_h)), 0, rows - 1)
+            let bx = clamp_u64(bdiag_core.math_det.safe_to_i32(bdiag_core.math_det.round_f32(sg.x1 / cell_w)), 0, cols - 1)
+            let by = clamp_u64(bdiag_core.math_det.safe_to_i32(bdiag_core.math_det.round_f32(sg.y1 / cell_h)), 0, rows - 1)
+            if ax != bx || ay != by {
+                gsegs.push((ax, ay, bx, by))
+            }
+        }
+        let n_gs = gsegs.len()
+        for si in 0..n_gs {
+            let (ax, ay, bx, by) = gsegs[si]
+            if ay == by {
+                let lo = if ax < bx { ax } else { bx }
+                let hi = if ax < bx { bx } else { ax }
+                for x in lo..=hi { put_cell(mut grid, cols, rows, x, ay, 0x2500) }
+                if si + 1 == n_gs {
+                    let tip_x = if bx > ax + 1 { bx - 1 } else if ax > bx + 1 { bx + 1 } else { bx }
+                    put_cell(mut grid, cols, rows, tip_x, by, if bx >= ax { 0x25B6 } else { 0x25C0 })
+                }
+            } else {
+                let lo = if ay < by { ay } else { by }
+                let hi = if ay < by { by } else { ay }
+                for y in lo..=hi { put_cell(mut grid, cols, rows, ax, y, 0x2502) }
+                if si + 1 == n_gs {
+                    let tip_y = if by > ay + 1 { by - 1 } else if ay > by + 1 { by + 1 } else { by }
+                    put_cell(mut grid, cols, rows, bx, tip_y, if by >= ay { 0x25BC } else { 0x25B2 })
+                }
+            }
+        }
+        // Place orthogonal corner glyphs where consecutive horizontal & vertical segments meet
+        for si in 0..n_gs {
+            if si + 1 >= n_gs { break }
+            let (ax0, ay0, bx0, by0) = gsegs[si]
+            let (ax1, ay1, bx1, by1) = gsegs[si + 1]
+            if bx0 == ax1 && by0 == ay1 {
+                let prev_horiz = ay0 == by0
+                let next_horiz = ay1 == by1
+                if prev_horiz != next_horiz {
+                    match corner_glyph(ax0, ay0, bx0, by0, bx1, by1) {
+                        .Some(cg) => put_cell(mut grid, cols, rows, bx0, by0, cg)
+                        .None => {}
+                    }
+                }
+            }
+        }
+    }
+
+    // Draw Node boxes last so node interiors are cleared of edge strokes and borders stay intact
+    let box_bounds: Vec<(u64, u64, u64, u64)> = []
+    let node_px_boxes: Vec<(f32, f32, f32, f32)> = []
+    for i in 0..sc.meta.len() {
+        let m = sc.meta[i]
+        if m.role != .Node { continue }
+        let r = m.world_bbox
+        let x0 = clamp_u64(bdiag_core.math_det.safe_to_i32(bdiag_core.math_det.round_f32(r.x / cell_w)), 0, cols - 3)
+        let y0 = clamp_u64(bdiag_core.math_det.safe_to_i32(bdiag_core.math_det.round_f32(r.y / cell_h)), 0, rows - 3)
+        let w_cols_raw = bdiag_core.math_det.safe_to_i32(bdiag_core.math_det.round_f32(r.w / cell_w))
+        let w_cols = if w_cols_raw < 2 { 2 } else { w_cols_raw }
+        let h_rows_raw = bdiag_core.math_det.safe_to_i32(bdiag_core.math_det.round_f32(r.h / cell_h))
+        let h_rows = if r.h <= 44.0 { 2 } else if h_rows_raw < 2 { 2 } else { h_rows_raw }
+        let x1 = clamp_u64(x0.to_i32() + w_cols, x0 + 2, cols - 1)
+        let y1 = clamp_u64(y0.to_i32() + h_rows, y0 + 2, rows - 1)
+        draw_box(mut grid, mut box_border, cols, rows, x0, y0, x1, y1, .Node)
+        box_bounds.push((x0, y0, x1, y1))
+        node_px_boxes.push((r.x, r.y, r.x + r.w, r.y + r.h))
+    }
+
+    // Overlay GlyphRuns: Node-interior labels centered cleanly inside [bx0+1, bx1),
+    // external labels (edge labels, sequence messages) nudged off box borders & overwriting edges cleanly
+    let border_view = box_border.view_of()
+    for ni in 0..sc.nodes.len() {
+        match sc.nodes[ni] {
+            .GlyphRun(run) => {
+                let tx = clamp_u64(bdiag_core.math_det.safe_to_i32(bdiag_core.math_det.round_f32(run.origin_x / cell_w)), 0, cols - 1)
+                let ty = clamp_u64(bdiag_core.math_det.safe_to_i32(bdiag_core.math_det.round_f32((run.origin_y - run.size_pt * 0.4) / cell_h)), 0, rows - 1)
+                let tw = str_term_width(run.text)
+
+                let inside_node: Option<u64> = .None
+                for bi in 0..box_bounds.len() {
+                    let (bx0, by0, bx1, by1) = box_bounds[bi]
+                    let (px0, py0, px1, py1) = node_px_boxes[bi]
+                    let py_mid = run.origin_y - run.size_pt * 0.3
+                    let px_in = (run.origin_x + 2.0) >= px0 && run.origin_x <= px1 && py_mid >= py0 && py_mid <= py1
+                    let grid_in = tx >= bx0 && tx <= bx1 && ty > by0 && ty < by1
+                    if px_in || grid_in {
+                        inside_node = .Some(bi)
+                        break
+                    }
+                }
+
+                match inside_node {
+                    .Some(bi) => {
+                        let (bx0, by0, bx1, by1) = box_bounds[bi]
+                        let eff_y = if ty <= by0 { by0 + 1 } else if ty >= by1 { by1 - 1 } else { ty }
+                        let inner_w = if bx1 > bx0 + 1 { bx1 - bx0 - 1 } else { 0 }
+                        let start_x = if tw < inner_w { bx0 + 1 + (inner_w - tw) / 2 } else { bx0 + 1 }
+                        draw_node_text(mut grid, cols, rows, start_x, eff_y, bx1, run.text)
+                    }
+                    .None => {
+                        let eff_y = ty
+                        // For Sequence messages, always place message labels exactly 1 row above their arrow line
+                        if !has_meta_edges {
+                            for ai in 0..seq_arrows.len() {
+                                let (a_lo, a_hi, ay, ay_px) = seq_arrows[ai]
+                                if run.origin_y <= ay_px + 1.0 && run.origin_y >= ay_px - 14.0 && (tx + tw) > a_lo && tx <= a_hi + 2 {
+                                    eff_y = if ay > 0 { ay - 1 } else { 0 }
+                                    break
+                                }
+                            }
+                        }
+
+                        // Nudge external edge labels off any Node/Cluster border cell (`╭──╮` / `╰──╯` / `│`)
+                        let eff_x = tx
+                        if hits_box_border(border_view, cols, rows, eff_x, eff_y, tw) {
+                            let hit_bot = false
+                            let hit_top = false
+                            for bi in 0..box_bounds.len() {
+                                let (bx0, by0, bx1, by1) = box_bounds[bi]
+                                if eff_x + tw > bx0 && eff_x <= bx1 {
+                                    if eff_y == by1 { hit_bot = true }
+                                    if eff_y == by0 { hit_top = true }
+                                }
+                            }
+                            if hit_bot && eff_y + 1 < rows && !hits_box_border(border_view, cols, rows, eff_x, eff_y + 1, tw) {
+                                eff_y = eff_y + 1
+                            } else if hit_top && eff_y > 0 && !hits_box_border(border_view, cols, rows, eff_x, eff_y - 1, tw) {
+                                eff_y = eff_y - 1
+                            } else if eff_y + 1 < rows && !hits_box_border(border_view, cols, rows, eff_x, eff_y + 1, tw) {
+                                eff_y = eff_y + 1
+                            } else if eff_y > 0 && !hits_box_border(border_view, cols, rows, eff_x, eff_y - 1, tw) {
+                                eff_y = eff_y - 1
+                            } else if eff_x + 1 + tw <= cols && !hits_box_border(border_view, cols, rows, eff_x + 1, eff_y, tw) {
+                                eff_x = eff_x + 1
+                            } else if eff_x + 2 + tw <= cols && !hits_box_border(border_view, cols, rows, eff_x + 2, eff_y, tw) {
+                                eff_x = eff_x + 2
+                            } else if eff_x >= 1 && !hits_box_border(border_view, cols, rows, eff_x - 1, eff_y, tw) {
+                                eff_x = eff_x - 1
+                            }
+                        }
+                        draw_free_text(mut grid, border_view, cols, rows, eff_x, eff_y, cols, run.text)
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    grid_to_trimmed_str(grid.view_of(), cols, rows)
+}

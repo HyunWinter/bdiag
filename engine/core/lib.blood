@@ -1,0 +1,63 @@
+namespace bdiag_core
+
+@derive(Copy, Eq)
+pub enum OutputFormat {
+    Svg
+    Png
+    Pdf
+    Ansi
+}
+
+@derive(Copy)
+pub struct RenderOptions {
+    pub dsl: bdiag_core.dsl_mermaid.DslKind
+    pub format: OutputFormat
+    pub scale: f32
+    pub outline_text: bool
+    pub verify_geometry: bool
+}
+
+pub fn RenderOptions.default() -> RenderOptions {
+    RenderOptions {
+        dsl: .Auto,
+        format: .Svg,
+        scale: 2.0,
+        outline_text: false,
+        verify_geometry: false,
+    }
+}
+
+pub struct RenderOutput {
+    pub bytes: Vec<u8>
+    pub width: f32
+    pub height: f32
+    pub violation_count: u32
+}
+
+pub fn render(src: str, opts: RenderOptions, fonts: bdiag_core.font.FontRegistry) -> RenderOutput fails { bdiag_core.error.EngineError } {
+    if !bdiag_core.math_det.is_finite_f32(opts.scale) || opts.scale < 1.0 || opts.scale > 4.0 {
+        fail .ParseError(1, 1, "scale must be a finite number between 1.0 and 4.0")
+    }
+    let sc = bdiag_core.dsl_mermaid.compile_to_scene(src, opts.dsl, fonts)?
+    bdiag_core.scene.Scene.check_budget(sc)?
+
+    let vcount: u32 = 0
+    if opts.verify_geometry {
+        let vs = bdiag_core.verify.verify_scene_invariants(sc)
+        vcount = vs.len().to_u32()
+        if vcount > 0 {
+            fail .InvalidGeometry("scene geometry invariant check failed with $vcount violation(s)")
+        }
+    }
+
+    let w = sc.width
+    let h = sc.height
+    let bytes = match opts.format {
+        .Svg => std.bytes.of_str(bdiag_core.render_svg.render_svg(sc, fonts, opts.outline_text)?)
+        .Png => bdiag_core.render_raster.render_png(sc, fonts, opts.scale)?
+        .Pdf => bdiag_core.render_pdf.render_pdf(sc, fonts, opts.outline_text)?
+        .Ansi => std.bytes.of_str(bdiag_core.render_ansi.render_ansi(sc))
+    }
+
+    RenderOutput { bytes, width: w, height: h, violation_count: vcount }
+}

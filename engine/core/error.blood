@@ -1,0 +1,46 @@
+namespace bdiag_core.error
+
+pub const MAX_INPUT_BYTES: u64 = 2_097_152
+pub const MAX_NESTING_DEPTH: u32 = 32
+pub const MAX_NODES: u64 = 5_000
+pub const MAX_EDGES: u64 = 20_000
+pub const MAX_DUMMY_NODES: u64 = 50_000
+pub const MAX_SWEEPS: u32 = 24
+pub const MAX_SWEEPS_LARGE: u32 = 8
+pub const MAX_CANVAS_SIDE: u32 = 16_384
+pub const MAX_CANVAS_PIXELS: u64 = 67_108_864
+pub const MAX_PATH_CMDS: u64 = 2_000_000
+
+pub enum EngineError {
+    UnsupportedDiagram(str)
+    ParseError(u32, u32, str)
+    LimitExceeded(str)
+    BudgetExceeded(str)
+    FontError(str)
+    InvalidGeometry(str)
+    EncodeError(str)
+}
+
+pub fn EngineError.message(e: EngineError) -> str {
+    match e {
+        .UnsupportedDiagram(m) => "unsupported diagram: $m"
+        .ParseError(line, col, m) => "parse error at $line:$col: $m"
+        .LimitExceeded(m) => "limit exceeded: $m"
+        .BudgetExceeded(m) => "budget exceeded: $m"
+        .FontError(m) => "font error: $m"
+        .InvalidGeometry(m) => "invalid geometry: $m"
+        .EncodeError(m) => "encode error: $m"
+    }
+}
+
+pub fn EngineError.exit_code(e: EngineError) -> u8 {
+    match e {
+        .UnsupportedDiagram(_) => 2
+        .ParseError(_, _, _) => 2
+        .LimitExceeded(_) => 3
+        .BudgetExceeded(_) => 3
+        .FontError(_) => 4
+        .InvalidGeometry(_) => 4
+        .EncodeError(_) => 1
+    }
+}

@@ -1,0 +1,431 @@
+namespace bdiag_core.scene
+
+@derive(Copy, Eq)
+pub struct NodeIdx {
+    pub raw: u32
+}
+
+@derive(Copy, Eq)
+pub struct ClipIdx {
+    pub raw: u32
+}
+
+@derive(Copy, Eq)
+pub struct FontIdx {
+    pub raw: u32
+}
+
+@derive(Copy)
+pub struct Rect {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+}
+
+pub fn Rect.new(x: f32, y: f32, w: f32, h: f32) -> Rect {
+    Rect {
+        x: bdiag_core.math_det.normalize_zero(x),
+        y: bdiag_core.math_det.normalize_zero(y),
+        w: bdiag_core.math_det.normalize_zero(w),
+        h: bdiag_core.math_det.normalize_zero(h),
+    }
+}
+
+@derive(Copy)
+pub struct Affine2D {
+    pub a: f32
+    pub b: f32
+    pub c: f32
+    pub d: f32
+    pub e: f32
+    pub f: f32
+}
+
+pub fn Affine2D.identity() -> Affine2D {
+    Affine2D { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 }
+}
+
+pub fn Affine2D.mul(lhs: Affine2D, rhs: Affine2D) -> Affine2D {
+    Affine2D {
+        a: lhs.a * rhs.a + lhs.c * rhs.b,
+        b: lhs.b * rhs.a + lhs.d * rhs.b,
+        c: lhs.a * rhs.c + lhs.c * rhs.d,
+        d: lhs.b * rhs.c + lhs.d * rhs.d,
+        e: lhs.a * rhs.e + lhs.c * rhs.f + lhs.e,
+        f: lhs.b * rhs.e + lhs.d * rhs.f + lhs.f,
+    }
+}
+
+pub fn Affine2D.apply_x(m: Affine2D, x: f32, y: f32) -> f32 { m.a * x + m.c * y + m.e }
+pub fn Affine2D.apply_y(m: Affine2D, x: f32, y: f32) -> f32 { m.b * x + m.d * y + m.f }
+
+@derive(Copy, Eq)
+pub struct Rgba8 {
+    pub r: u8
+    pub g: u8
+    pub b: u8
+    pub a: u8
+}
+
+pub fn Rgba8.rgb(r: u8, g: u8, b: u8) -> Rgba8 { Rgba8 { r, g, b, a: 255 } }
+pub fn Rgba8.rgba(r: u8, g: u8, b: u8, a: u8) -> Rgba8 { Rgba8 { r, g, b, a } }
+
+@derive(Copy, Eq)
+pub enum FillRule { NonZero, EvenOdd }
+
+@derive(Copy, Eq)
+pub enum LineCap { Butt, Round, Square }
+
+@derive(Copy, Eq)
+pub enum LineJoin { Miter, Round, Bevel }
+
+@derive(Copy, Eq)
+pub enum SpreadMethod { Pad, Reflect, Repeat }
+
+@derive(Copy)
+pub struct GradientStop {
+    pub offset: f32
+    pub color: Rgba8
+}
+
+pub struct LinearGrad {
+    pub x0: f32
+    pub y0: f32
+    pub x1: f32
+    pub y1: f32
+    pub spread: SpreadMethod
+    pub stops: Vec<GradientStop>
+}
+
+pub struct RadialGrad {
+    pub cx: f32
+    pub cy: f32
+    pub r: f32
+    pub spread: SpreadMethod
+    pub stops: Vec<GradientStop>
+}
+
+pub struct ClipPathDef {
+    pub cmds: Vec<PathCmd>
+    pub rule: FillRule
+}
+
+pub struct ResourceTable {
+    pub linear_grads: Vec<LinearGrad>
+    pub radial_grads: Vec<RadialGrad>
+    pub clips: Vec<ClipPathDef>
+}
+
+pub fn ResourceTable.empty() -> ResourceTable {
+    ResourceTable { linear_grads: [], radial_grads: [], clips: [] }
+}
+
+@derive(Copy, Eq)
+pub enum Paint {
+    Solid(Rgba8)
+    LinearGradient(u32)
+    RadialGradient(u32)
+}
+
+pub struct StrokeStyle {
+    pub width: f32
+    pub cap: LineCap
+    pub join: LineJoin
+    pub miter_limit: f32
+    pub dash_array: Vec<f32>
+    pub dash_offset: f32
+}
+
+pub fn StrokeStyle.solid(width: f32) -> StrokeStyle {
+    StrokeStyle {
+        width,
+        cap: .Round,
+        join: .Round,
+        miter_limit: 4.0,
+        dash_array: [],
+        dash_offset: 0.0,
+    }
+}
+
+pub fn StrokeStyle.dashed(width: f32, dash: f32, gap: f32) -> StrokeStyle {
+    StrokeStyle {
+        width,
+        cap: .Butt,
+        join: .Round,
+        miter_limit: 4.0,
+        dash_array: [dash, gap],
+        dash_offset: 0.0,
+    }
+}
+
+@derive(Copy)
+pub enum PathCmd {
+    MoveTo(f32, f32)
+    LineTo(f32, f32)
+    QuadTo(f32, f32, f32, f32)
+    CubicTo(f32, f32, f32, f32, f32, f32)
+    Close
+}
+
+@derive(Copy)
+pub struct PositionedGlyph {
+    pub gid: u32
+    pub codepoint: u32
+    pub x_adv: f32
+    pub x_off: f32
+    pub y_off: f32
+    pub cluster: u32
+}
+
+pub struct GroupData {
+    pub transform: Affine2D
+    pub opacity: f32
+    pub clip: Option<ClipIdx>
+    pub z_index: i32
+    pub children: Vec<NodeIdx>
+}
+
+pub struct PathData {
+    pub cmds: Vec<PathCmd>
+    pub fill: Option<Paint>
+    pub fill_rule: FillRule
+    pub stroke: Option<Paint>
+    pub stroke_style: StrokeStyle
+}
+
+@derive(Copy, Eq)
+pub enum TextAnchor { Start, Middle, End }
+
+pub struct GlyphRunData {
+    pub font: FontIdx
+    pub size_pt: f32
+    pub origin_x: f32
+    pub origin_y: f32
+    pub anchor: TextAnchor
+    pub bold: bool
+    pub italic: bool
+    pub glyphs: Vec<PositionedGlyph>
+    pub text: str
+    pub fill: Rgba8
+}
+
+pub enum SceneNode {
+    Group(GroupData)
+    Path(PathData)
+    GlyphRun(GlyphRunData)
+}
+
+@derive(Copy, Eq)
+pub enum SemanticRole {
+    Node
+    Cluster
+    Edge
+    Label
+}
+
+@derive(Copy)
+pub struct EdgeSeg {
+    pub x0: f32
+    pub y0: f32
+    pub x1: f32
+    pub y1: f32
+}
+
+pub struct SemanticMeta {
+    pub id: str
+    pub role: SemanticRole
+    pub parent_cluster: Option<u32>
+    pub edge_src_meta: Option<u32>
+    pub edge_dst_meta: Option<u32>
+    pub world_bbox: Rect
+    pub edge_segs: Vec<EdgeSeg>
+}
+
+pub struct Scene {
+    pub width: f32
+    pub height: f32
+    pub background: Option<Rgba8>
+    pub defs: ResourceTable
+    pub nodes: Vec<SceneNode>
+    pub root: NodeIdx
+    pub meta: Vec<SemanticMeta>
+    pub total_path_cmds: u64
+}
+
+pub fn Scene.new(width: f32, height: f32, bg: Option<Rgba8>) -> Scene {
+    let root_group = SceneNode.Group(GroupData {
+        transform: Affine2D.identity(),
+        opacity: 1.0,
+        clip: .None,
+        z_index: 0,
+        children: [],
+    })
+    let nodes: Vec<SceneNode> = [root_group]
+    Scene {
+        width: bdiag_core.math_det.normalize_zero(width),
+        height: bdiag_core.math_det.normalize_zero(height),
+        background: bg,
+        defs: ResourceTable.empty(),
+        nodes,
+        root: NodeIdx { raw: 0 },
+        meta: [],
+        total_path_cmds: 0,
+    }
+}
+
+pub fn Scene.add_node(mut s: Scene, move node: SceneNode) -> NodeIdx {
+    let added_cmds: u64 = match node {
+        .Path(p) => p.cmds.len()
+        _ => 0
+    }
+    s.total_path_cmds += added_cmds
+    let id = NodeIdx { raw: s.nodes.len().to_u32() }
+    s.nodes.push(move node)
+    let placeholder = SceneNode.Group(GroupData {
+        transform: Affine2D.identity(),
+        opacity: 1.0,
+        clip: .None,
+        z_index: 0,
+        children: [],
+    })
+    match try s.nodes.replace(0, move placeholder) {
+        .Ok(root_node) => {
+            match move root_node {
+                .Group(g) => {
+                    g.children.push(id)
+                    let _ = s.nodes.replace(0, .Group(move g)) catch { std.NotFound { .. } => .Group(GroupData { transform: Affine2D.identity(), opacity: 1.0, clip: .None, z_index: 0, children: [] }) }
+                }
+                other => {
+                    let _ = s.nodes.replace(0, move other) catch { std.NotFound { .. } => .Group(GroupData { transform: Affine2D.identity(), opacity: 1.0, clip: .None, z_index: 0, children: [] }) }
+                }
+            }
+        }
+        .Err(_) => {}
+    }
+    id
+}
+
+pub fn Scene.check_budget(s: Scene) fails { bdiag_core.error.EngineError } {
+    if s.total_path_cmds > bdiag_core.error.MAX_PATH_CMDS {
+        fail .BudgetExceeded("scene path commands exceed MAX_PATH_CMDS (2000000)")
+    }
+}
+
+pub fn Scene.add_path(mut s: Scene, move cmds: Vec<PathCmd>, fill: Option<Paint>, stroke: Option<Paint>, move style: StrokeStyle) -> NodeIdx {
+    Scene.add_node(mut s, .Path(PathData {
+        cmds: move cmds,
+        fill,
+        fill_rule: .NonZero,
+        stroke,
+        stroke_style: move style,
+    }))
+}
+
+pub fn rect_path(x: f32, y: f32, w: f32, h: f32, rx_in: f32) -> Vec<PathCmd> {
+    let rx = bdiag_core.math_det.min_f32(rx_in, bdiag_core.math_det.min_f32(w * 0.5, h * 0.5))
+    let cmds: Vec<PathCmd> = []
+    if rx <= 0.1 {
+        cmds.push(.MoveTo(x, y))
+        cmds.push(.LineTo(x + w, y))
+        cmds.push(.LineTo(x + w, y + h))
+        cmds.push(.LineTo(x, y + h))
+        cmds.push(.Close)
+    } else {
+        let k: f32 = 0.55228475 * rx
+        cmds.push(.MoveTo(x + rx, y))
+        cmds.push(.LineTo(x + w - rx, y))
+        cmds.push(.CubicTo(x + w - rx + k, y, x + w, y + rx - k, x + w, y + rx))
+        cmds.push(.LineTo(x + w, y + h - rx))
+        cmds.push(.CubicTo(x + w, y + h - rx + k, x + w - rx + k, y + h, x + w - rx, y + h))
+        cmds.push(.LineTo(x + rx, y + h))
+        cmds.push(.CubicTo(x + rx - k, y + h, x, y + h - rx + k, x, y + h - rx))
+        cmds.push(.LineTo(x, y + rx))
+        cmds.push(.CubicTo(x, y + rx - k, x + rx - k, y, x + rx, y))
+        cmds.push(.Close)
+    }
+    cmds
+}
+
+pub fn circle_path(cx: f32, cy: f32, r: f32) -> Vec<PathCmd> {
+    let k: f32 = 0.55228475 * r
+    let cmds: Vec<PathCmd> = []
+    cmds.push(.MoveTo(cx + r, cy))
+    cmds.push(.CubicTo(cx + r, cy + k, cx + k, cy + r, cx, cy + r))
+    cmds.push(.CubicTo(cx - k, cy + r, cx - r, cy + k, cx - r, cy))
+    cmds.push(.CubicTo(cx - r, cy - k, cx - k, cy - r, cx, cy - r))
+    cmds.push(.CubicTo(cx + k, cy - r, cx + r, cy - k, cx + r, cy))
+    cmds.push(.Close)
+    cmds
+}
+
+pub fn diamond_path(x: f32, y: f32, w: f32, h: f32) -> Vec<PathCmd> {
+    let cx = x + w * 0.5
+    let cy = y + h * 0.5
+    let cmds: Vec<PathCmd> = []
+    cmds.push(.MoveTo(cx, y))
+    cmds.push(.LineTo(x + w, cy))
+    cmds.push(.LineTo(cx, y + h))
+    cmds.push(.LineTo(x, cy))
+    cmds.push(.Close)
+    cmds
+}
+
+pub fn hexagon_path(x: f32, y: f32, w: f32, h: f32) -> Vec<PathCmd> {
+    let inset = bdiag_core.math_det.min_f32(14.0, w * 0.22)
+    let cy = y + h * 0.5
+    let cmds: Vec<PathCmd> = []
+    cmds.push(.MoveTo(x + inset, y))
+    cmds.push(.LineTo(x + w - inset, y))
+    cmds.push(.LineTo(x + w, cy))
+    cmds.push(.LineTo(x + w - inset, y + h))
+    cmds.push(.LineTo(x + inset, y + h))
+    cmds.push(.LineTo(x, cy))
+    cmds.push(.Close)
+    cmds
+}
+
+pub fn cylinder_body_path(x: f32, y: f32, w: f32, h: f32, ry: f32) -> Vec<PathCmd> {
+    let rx = w * 0.5
+    let cx = x + rx
+    let kx: f32 = 0.55228475 * rx
+    let ky: f32 = 0.55228475 * ry
+    let top_y = y + ry
+    let bot_y = y + h - ry
+    let cmds: Vec<PathCmd> = []
+    // Top ellipse upper half -> right side -> bottom ellipse lower half -> left side
+    cmds.push(.MoveTo(x, top_y))
+    cmds.push(.CubicTo(x, top_y - ky, cx - kx, y, cx, y))
+    cmds.push(.CubicTo(cx + kx, y, x + w, top_y - ky, x + w, top_y))
+    cmds.push(.LineTo(x + w, bot_y))
+    cmds.push(.CubicTo(x + w, bot_y + ky, cx + kx, y + h, cx, y + h))
+    cmds.push(.CubicTo(cx - kx, y + h, x, bot_y + ky, x, bot_y))
+    cmds.push(.Close)
+    cmds
+}
+
+pub fn cylinder_rim_path(x: f32, y: f32, w: f32, ry: f32) -> Vec<PathCmd> {
+    let rx = w * 0.5
+    let cx = x + rx
+    let kx: f32 = 0.55228475 * rx
+    let ky: f32 = 0.55228475 * ry
+    let top_y = y + ry
+    let cmds: Vec<PathCmd> = []
+    cmds.push(.MoveTo(x, top_y))
+    cmds.push(.CubicTo(x, top_y + ky, cx - kx, top_y + ry, cx, top_y + ry))
+    cmds.push(.CubicTo(cx + kx, top_y + ry, x + w, top_y + ky, x + w, top_y))
+    cmds
+}
+
+pub fn asymmetric_path(x: f32, y: f32, w: f32, h: f32) -> Vec<PathCmd> {
+    let notch = bdiag_core.math_det.min_f32(14.0, w * 0.2)
+    let cy = y + h * 0.5
+    let cmds: Vec<PathCmd> = []
+    cmds.push(.MoveTo(x, y))
+    cmds.push(.LineTo(x + w, y))
+    cmds.push(.LineTo(x + w, y + h))
+    cmds.push(.LineTo(x, y + h))
+    cmds.push(.LineTo(x + notch, cy))
+    cmds.push(.Close)
+    cmds
+}

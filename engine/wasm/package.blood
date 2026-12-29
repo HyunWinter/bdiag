@@ -1,0 +1,11 @@
+Package {
+    name: "bdiag_wasm"
+    src: "."
+    entry: "bdiag_wasm.root"
+    deps: [
+        Dep { name: "bdiag_core", source: .Path { path: "../core" }, caps: [] }
+    ]
+    caps: []
+    test_caps: []
+    ffi: Ffi { symbols: ["bdiag_*"] }
+}

@@ -1,0 +1,177 @@
+﻿namespace bdiag_core.graph_ir
+
+// Common Graph IR shared by Flowchart, State, Class, ER (and future D2/DOT frontends).
+// Zero `std.crypto` dependency: uses pure-Blood deterministic `bdiag_core.str_map.StrMap`.
+
+@derive(Copy, Eq)
+pub enum Direction { TB, BT, LR, RL }
+
+@derive(Copy, Eq)
+pub enum NodeShape {
+    Rect
+    Rounded
+    Stadium
+    Diamond
+    Hexagon
+    Parallelogram
+    ParallelogramAlt
+    Trapezoid
+    Asymmetric
+    Circle
+    DoubleCircle
+    Cylinder
+    Subroutine
+    StartDot
+    EndDot
+    ForkBar
+    ClassBox
+    ErTable
+}
+
+@derive(Copy, Eq)
+pub enum EdgeStyle { Solid, Dashed, Thick, Invisible }
+
+@derive(Copy, Eq)
+pub enum ArrowKind {
+    None
+    Normal
+    Open
+    HollowTriangle
+    Diamond
+    HollowDiamond
+    Circle
+    Cross
+    CrowOne
+    CrowOneOnly
+    CrowZeroOne
+    CrowMany
+    CrowOneMany
+    CrowZeroMany
+}
+
+pub struct GNode {
+    pub id: str
+    pub label: str
+    pub stereotype: str            // For Class `<<interface>>` / `<<abstract>>` headers
+    pub extra_lines: Vec<str>      // For Class fields / ER columns / State descriptions
+    pub method_lines: Vec<str>     // For Class methods compartment (separated by divider)
+    pub shape: NodeShape
+    pub subgraph: Option<u32>
+    pub fill: Option<bdiag_core.scene.Rgba8>
+    pub stroke: Option<bdiag_core.scene.Rgba8>
+    pub text_color: Option<bdiag_core.scene.Rgba8>
+    // Computed layout fields
+    pub width: f32
+    pub height: f32
+    pub x: f32
+    pub y: f32
+    pub layer: u32
+    pub order: u32
+}
+
+pub struct GEdge {
+    pub src: u32
+    pub dst: u32
+    pub label: str
+    pub src_mult: str
+    pub dst_mult: str
+    pub style: EdgeStyle
+    pub src_arrow: ArrowKind
+    pub dst_arrow: ArrowKind
+    pub reversed: bool
+}
+
+pub struct GSubgraph {
+    pub id: str
+    pub title: str
+    pub parent: Option<u32>
+    pub direction: Option<Direction>
+    pub bbox: bdiag_core.scene.Rect
+}
+
+pub struct Graph {
+    pub title: str
+    pub direction: Direction
+    pub nodes: Vec<GNode>
+    pub edges: Vec<GEdge>
+    pub subgraphs: Vec<GSubgraph>
+    pub id_map: bdiag_core.str_map.StrMap
+}
+
+pub fn Graph.new(direction: Direction) -> Graph {
+    Graph {
+        title: "",
+        direction,
+        nodes: [],
+        edges: [],
+        subgraphs: [],
+        id_map: bdiag_core.str_map.StrMap.new(),
+    }
+}
+
+pub fn Graph.ensure_node(mut g: Graph, id: str, label: str, shape: NodeShape, subgraph: Option<u32>) -> u32 fails { bdiag_core.error.EngineError } {
+    match bdiag_core.str_map.StrMap.get(g.id_map, id) {
+        .Some(idx64) => {
+            let ui = idx64
+            if !label.is_empty() && g.nodes[ui].label == g.nodes[ui].id {
+                g.nodes[ui].label = label.clone()
+            }
+            // Allow upgrading default Rect or Rounded shapes to more specific shapes (e.g. <<fork>>, <<choice>>, Diamond)
+            if shape != .Rect && (g.nodes[ui].shape == .Rect || (g.nodes[ui].shape == .Rounded && (shape == .ForkBar || shape == .Diamond || shape == .StartDot || shape == .EndDot))) {
+                g.nodes[ui].shape = shape
+            }
+            if g.nodes[ui].subgraph is .None && subgraph is .Some(_) {
+                g.nodes[ui].subgraph = subgraph
+            }
+            ui.to_u32()
+        }
+        .None => {
+            if g.nodes.len() >= bdiag_core.error.MAX_NODES {
+                fail .LimitExceeded("node count exceeds MAX_NODES (5000)")
+            }
+            let idx = g.nodes.len().to_u32()
+            let eff_label = if label.is_empty() { id.clone() } else { label.clone() }
+            g.nodes.push(GNode {
+                id: id.clone(),
+                label: move eff_label,
+                stereotype: "",
+                extra_lines: [],
+                method_lines: [],
+                shape,
+                subgraph,
+                fill: .None,
+                stroke: .None,
+                text_color: .None,
+                width: 0.0,
+                height: 0.0,
+                x: 0.0,
+                y: 0.0,
+                layer: 0,
+                order: 0,
+            })
+            bdiag_core.str_map.StrMap.insert(mut g.id_map, id, idx.to_u64())
+            idx
+        }
+    }
+}
+
+pub fn Graph.add_edge(mut g: Graph, src: u32, dst: u32, label: str, style: EdgeStyle, src_arrow: ArrowKind, dst_arrow: ArrowKind) fails { bdiag_core.error.EngineError } {
+    Graph.add_edge_with_mult(mut g, src, dst, label, "", "", style, src_arrow, dst_arrow)?
+}
+
+pub fn Graph.add_edge_with_mult(mut g: Graph, src: u32, dst: u32, label: str, src_mult: str, dst_mult: str, style: EdgeStyle, src_arrow: ArrowKind, dst_arrow: ArrowKind) fails { bdiag_core.error.EngineError } {
+    if g.edges.len() >= bdiag_core.error.MAX_EDGES {
+        fail .LimitExceeded("edge count exceeds MAX_EDGES (20000)")
+    }
+    g.edges.push(GEdge {
+        src,
+        dst,
+        label: label.clone(),
+        src_mult: src_mult.clone(),
+        dst_mult: dst_mult.clone(),
+        style,
+        src_arrow,
+        dst_arrow,
+        reversed: false,
+    })
+}

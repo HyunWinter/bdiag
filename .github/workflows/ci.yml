@@ -1,0 +1,88 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.25"
+  BINARYEN_VERSION: "version_134.a"
+
+jobs:
+  check-test-wasm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install Clang, LLD, and Binaryen ${{ env.BINARYEN_VERSION }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y clang lld python3
+          curl -fsSL "https://github.com/WebAssembly/binaryen/releases/download/${BINARYEN_VERSION}/binaryen-${BINARYEN_VERSION}-x86_64-linux.tar.gz" -o /tmp/binaryen.tar.gz
+          tar -xzf /tmp/binaryen.tar.gz -C "$HOME"
+          "$HOME/binaryen-${BINARYEN_VERSION}/bin/wasm-opt" --version
+          echo "$HOME/binaryen-${BINARYEN_VERSION}/bin" >> "$GITHUB_PATH"
+      - name: Install & Verify Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          set -euo pipefail
+          base="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}"
+          archive="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          curl -fsSL "$base/$archive" -o "/tmp/$archive"
+          curl -fsSL "$base/SHA256SUMS.txt" -o /tmp/SHA256SUMS.txt
+          (set -euo pipefail; cd /tmp && grep "  $archive\$" SHA256SUMS.txt | sha256sum -c -)
+          mkdir -p "$HOME/.blood"
+          tar -xzf "/tmp/$archive" -C "$HOME/.blood"
+          if [ -x "$HOME/.blood/blood" ]; then
+            blood_bin="$HOME/.blood"
+          elif [ -x "$HOME/.blood/bin/blood" ]; then
+            blood_bin="$HOME/.blood/bin"
+          else
+            echo "ERROR: blood binary not found in $HOME/.blood" >&2
+            exit 1
+          fi
+          "$blood_bin/blood" --version
+          echo "$blood_bin" >> "$GITHUB_PATH"
+      - name: Check, Lint (0 findings), and Native Unit Tests
+        working-directory: engine
+        run: |
+          blood pkg fetch
+          blood check --frozen
+          blood lint
+          blood test
+      - name: Build Native CLI, Kroki Server, and Zero-Import Wasm
+        working-directory: engine
+        run: |
+          mkdir -p out
+          blood build bdiag_cli.main -o out/bdiag --release --opt z
+          blood build bdiag_server.main -o out/bdiag-server --release --opt z
+          blood build bdiag_wasm.root -o out/bdiag.wasm --emit cdylib --target wasm32-unknown-unknown --release --opt z
+          wasm-opt -Oz --enable-simd --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals out/bdiag.wasm -o out/bdiag.opt.wasm
+          cp out/bdiag.opt.wasm ../packages/bdiag-wasm/dist/bdiag.wasm
+      - name: Verify Zero-Import Wasm & npm SDK Tests
+        working-directory: packages/bdiag-wasm
+        run: npm test
+      - name: Verify npm Pack Contents & License Byte Parity
+        run: |
+          set -euo pipefail
+          cmp -s LICENSE packages/bdiag-wasm/LICENSE
+          cmp -s THIRD-PARTY-NOTICES.md packages/bdiag-wasm/THIRD-PARTY-NOTICES.md
+          diff -rq licenses packages/bdiag-wasm/licenses
+          (cd packages/bdiag-wasm && npm pack --dry-run)
+      - name: Verify CLI, Server (Chunked & Slowloris), and Cross-Target E2E
+        run: |
+          node scripts/verify_cli_and_server.mjs
+          node scripts/verify_mvp_e2e.mjs
+      - name: Verify PDF 1.7 Type0/ToUnicode CMap (CJK Subset + LaTeX Math)
+        run: |
+          python3 -c 'import subprocess; src = "flowchart LR\n  A[\uCF54\uC5B4 \uC5D4\uC9C4] --> B[\uC785\uB825 DSL]\n".encode(); subprocess.run(["./engine/out/bdiag", "--format", "pdf", "--font", "assets/fonts/Pretendard-Regular.subset.woff2", "-o", "/tmp/cjk.pdf"], input=src, check=True); subprocess.run(["python3", "scripts/verify_pdf.py", "/tmp/cjk.pdf", "\uCF54\uC5B4 \uC5D4\uC9C4", "\uC785\uB825 DSL"], check=True)'
+          printf '\\frac{a+b}{c^2} = \\sqrt{x}\n' | ./engine/out/bdiag --from tex --format pdf -o /tmp/math.pdf
+          python3 scripts/verify_pdf.py /tmp/math.pdf "=" "2"
+      - name: Verify Official Mermaid Conformance (Cross-Platform, XML + Geometry)
+        run: node scripts/run_mermaid_conformance.mjs

@@ -1,0 +1,10 @@
+Package {
+    name: "bdiag_cli"
+    src: "."
+    entry: "bdiag_cli.main"
+    deps: [
+        Dep { name: "bdiag_core", source: .Path { path: "../core" }, caps: [] }
+    ]
+    caps: [.Fs, .Stdio, .Env]
+    test_caps: []
+}

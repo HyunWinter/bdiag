@@ -1,0 +1,164 @@
+﻿namespace bdiag_wasm
+
+// Zero-import Wasm32 ABI (`imports.length === 0`, `caps: []`).
+//
+// Calling convention (freestanding linear memory via runtime `blood_alloc`/`blood_free`):
+//   `bdiag_render_into(src_ptr, src_len, fonts_ptr, fonts_len, dsl, fmt, flags, scale_x10, out_ptr, out_cap) -> i32`
+//     - `fonts_bytes`:
+//         * empty (`len == 0`): built-in Inter + STIX Two Math Subset + Pretendard BDMT
+//         * starts with magic `BDFB` (`[66, 68, 70, 66]`): multi-font/BDMT bundle:
+//             `[4B "BDFB"][u32_le count] { [u8 kind: 0=font, 1=bdmt][u32_le len][bytes[len]] }*`
+//         * otherwise: single raw TTF/OTF/WOFF1/WOFF2 font buffer (backwards-compatible)
+//     - `dsl`: `0=auto, 1=mermaid, 2=tex`
+//     - `fmt`: `0=svg, 1=png, 2=pdf, 3=ansi`
+//     - `flags`: bit0 = `outline_text`, bit1 = `verify_geometry`
+//     - `scale_x10`: `10..40` (1.0x..4.0x); invalid values return `-2`
+//     - Returns:
+//         `>= 0`: exact output byte length written into `out[0..len]`
+//         `-1`: invalid UTF-8 input (UTF-8 diagnostic written NUL-terminated into `out`)
+//         `-2`: parse / unsupported diagram / invalid option error (diagnostic in `out`)
+//         `-3`: limit / budget exceeded (diagnostic in `out`)
+//         `-4`: font / geometry error (diagnostic in `out`)
+//         `-5`: encode error (diagnostic in `out`)
+//         `-(1000000 + needed_len)`: `out_cap` too small; retry with buffer of `needed_len` bytes
+
+priv fn rd_u32_le(b: [u8], o: u64) -> u32 {
+    b[o].to_u32() | (b[o + 1].to_u32() << 8) | (b[o + 2].to_u32() << 16) | (b[o + 3].to_u32() << 24)
+}
+
+priv fn write_err_msg(mut out: [u8], msg: str) {
+    if out.len() == 0 { return }
+    let max_n = if msg.len() < out.len() - 1 { msg.len() } else { out.len() - 1 }
+    for i in 0..max_n {
+        out[i] = msg.byte(i)
+    }
+    out[max_n] = 0
+}
+
+priv fn decode_dsl(code: u32) -> Option<bdiag_core.dsl_mermaid.DslKind> {
+    if code == 0 { .Some(.Auto) }
+    else if code == 1 { .Some(.Mermaid) }
+    else if code == 2 { .Some(.Tex) }
+    else { .None }
+}
+
+priv fn decode_fmt(code: u32) -> Option<bdiag_core.OutputFormat> {
+    if code == 0 { .Some(.Svg) }
+    else if code == 1 { .Some(.Png) }
+    else if code == 2 { .Some(.Pdf) }
+    else if code == 3 { .Some(.Ansi) }
+    else { .None }
+}
+
+priv fn error_to_code(e: bdiag_core.error.EngineError) -> i32 {
+    match e {
+        .UnsupportedDiagram(_) => -2
+        .ParseError(_, _, _) => -2
+        .LimitExceeded(_) => -3
+        .BudgetExceeded(_) => -3
+        .FontError(_) => -4
+        .InvalidGeometry(_) => -4
+        .EncodeError(_) => -5
+    }
+}
+
+priv fn load_font_bundle(mut fonts: bdiag_core.font.FontRegistry, font_bytes: [u8]) fails { bdiag_core.error.EngineError } {
+    if font_bytes.len() == 0 { return }
+    // Check for `BDFB` multi-font/BDMT bundle header
+    if font_bytes.len() >= 8 && font_bytes[0] == 66 && font_bytes[1] == 68 && font_bytes[2] == 70 && font_bytes[3] == 66 {
+        let count = rd_u32_le(font_bytes, 4).to_u64()
+        if count > 64 { fail .LimitExceeded("font bundle exceeds 64 entries") }
+        let pos: u64 = 8
+        for i in 0..count {
+            if pos + 5 > font_bytes.len() { fail .FontError("truncated font bundle header") }
+            let kind = font_bytes[pos]
+            let flen = rd_u32_le(font_bytes, pos + 1).to_u64()
+            pos += 5
+            if flen > font_bytes.len() - pos { fail .FontError("truncated font bundle entry") }
+            let slice = font_bytes[pos..(pos + flen)]
+            if kind == 0 {
+                let _ = bdiag_core.font.FontRegistry.register_font(mut fonts, "custom_$i", slice)?
+            } else if kind == 1 {
+                bdiag_core.font.FontRegistry.register_bdmt(mut fonts, slice)?
+            } else {
+                fail .FontError("unknown font bundle entry kind")
+            }
+            pos += flen
+        }
+    } else {
+        let _ = bdiag_core.font.FontRegistry.register_font(mut fonts, "custom", font_bytes)?
+    }
+}
+
+priv fn render_impl(src_bytes: [u8], font_bytes: [u8], dsl_code: u32, fmt_code: u32, flags: u32, scale_x10: u32, mut out: [u8]) -> i32 {
+    let src = match try std.text.from_utf8_slice(src_bytes) {
+        .Ok(s) => s
+        .Err(_) => {
+            write_err_msg(mut out, "input is not valid UTF-8")
+            return -1
+        }
+    }
+    let dsl = match decode_dsl(dsl_code) {
+        .Some(d) => d
+        .None => {
+            write_err_msg(mut out, "invalid DSL code")
+            return -2
+        }
+    }
+    let fmt = match decode_fmt(fmt_code) {
+        .Some(f) => f
+        .None => {
+            write_err_msg(mut out, "invalid output format code")
+            return -2
+        }
+    }
+    if scale_x10 < 10 || scale_x10 > 40 {
+        write_err_msg(mut out, "scale must be between 1.0 and 4.0")
+        return -2
+    }
+
+    let fonts = bdiag_core.font.FontRegistry.with_builtin()
+    match try load_font_bundle(mut fonts, font_bytes) {
+        .Ok(_) => {}
+        .Err(e) => {
+            write_err_msg(mut out, bdiag_core.error.EngineError.message(e))
+            return error_to_code(e)
+        }
+    }
+
+    let opts = bdiag_core.RenderOptions {
+        dsl,
+        format: fmt,
+        scale: scale_x10.to_f32() * 0.1,
+        outline_text: (flags & 1) != 0,
+        verify_geometry: (flags & 2) != 0,
+    }
+    let res = match try bdiag_core.render(src, opts, fonts) {
+        .Ok(r) => r
+        .Err(e) => {
+            write_err_msg(mut out, bdiag_core.error.EngineError.message(e))
+            return error_to_code(e)
+        }
+    }
+    let n = res.bytes.len()
+    if n > out.len() {
+        return -(1_000_000 + n.to_i32())
+    }
+    for i in 0..n {
+        out[i] = res.bytes[i]
+    }
+    n.to_i32()
+}
+
+@export("bdiag_render_into")
+pub fn bdiag_render_into(src_bytes: [u8], font_bytes: [u8], dsl: u32, fmt: u32, flags: u32, scale_x10: u32, mut out: [u8]) -> i32 {
+    render_impl(src_bytes, font_bytes, dsl, fmt, flags, scale_x10, mut out)
+}
+
+/// Keep-alive entry for `--emit cdylib`
+pub fn root() -> i32 {
+    let sample = b"flowchart LR\nA-->B"
+    let empty_font: [u8; 0] = []
+    let buf: Vec<u8> = Vec.filled(4096, 0)
+    render_impl(sample, empty_font, 0, 0, 0, 10, mut buf.items.slice_mut(0, 4096))
+}

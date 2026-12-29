@@ -1,0 +1,541 @@
+namespace bdiag_server
+
+// Local Kroki-compatible HTTP/1.1 Server (`127.0.0.1:<port>`).
+// Concurrency: 8-worker `std.sync.Channel` pool (`scope` + `fork` on `std.tasks.PoolTasks`)
+//              with per-request 10s `with_timeout` (cancels Slowloris reads via `ECANCELED`).
+// Protocol:    supports `Content-Length` (strict validation) and `Transfer-Encoding: chunked`,
+//              proper `400`/`413`/`431` responses (RFC 9112 §9.6 graceful early-reject tear-down),
+//              and `Content-Security-Policy: sandbox` on SVG.
+// ZERO dependency on unaudited `pkg/tls` — production TLS termination MUST be delegated
+// to a reverse proxy (Caddy, nginx, Envoy; see `deploy/Caddyfile` and `deploy/nginx.conf`).
+
+pub const VERSION: str = "0.1.0"
+priv const REQUEST_TIMEOUT_NS: i64 = 10_000_000_000 // 10 seconds
+priv const EARLY_CLOSE_DRAIN_NS: i64 = 150_000_000  // 150 ms bounded drain per RFC 9112 §9.6
+priv const EARLY_CLOSE_MAX_READS: u32 = 1024        // up to 4 MiB (1024 * 4 KiB)
+priv const MAX_HEADER_BYTES: u64 = 32_768
+priv const MAX_RECV_ITERS: u32 = 65_536
+
+priv fn status_reason(code: u16) -> str {
+    if code == 200 { "OK" }
+    else if code == 400 { "Bad Request" }
+    else if code == 404 { "Not Found" }
+    else if code == 405 { "Method Not Allowed" }
+    else if code == 408 { "Request Timeout" }
+    else if code == 413 { "Payload Too Large" }
+    else if code == 422 { "Unprocessable Entity" }
+    else if code == 431 { "Request Header Fields Too Large" }
+    else { "Internal Server Error" }
+}
+
+priv fn find_crlf(buf: [u8], from: u64) -> Option<u64> {
+    if buf.len() < from + 2 { return .None }
+    for i in from..(buf.len() - 1) {
+        if buf[i] == 13 && buf[i + 1] == 10 { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_header_end(buf: [u8]) -> Option<u64> {
+    if buf.len() < 4 { return .None }
+    for i in 0..(buf.len() - 3) {
+        if buf[i] == 13 && buf[i + 1] == 10 && buf[i + 2] == 13 && buf[i + 3] == 10 {
+            return .Some(i + 4)
+        }
+    }
+    .None
+}
+
+priv fn slice_str(src: str, start: u64, end: u64) -> str {
+    if start >= end || end > src.len() { return "" }
+    let b = std.bytes.Bytes.with_capacity(end - start)
+    for i in start..end { b.push_byte(src.byte(i)) }
+    b.to_str() ?? ""
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 65 && c <= 90 { b.push_byte(c + 32) } else { b.push_byte(c) }
+    }
+    b.to_str() ?? s
+}
+
+priv fn parse_hex_u64(s: str) -> Option<u64> {
+    let t_full = s.trim()
+    // Strip optional RFC 9112 chunk extension (`;...`) BEFORE checking length/emptiness
+    let semi = t_full.find(";") ?? t_full.len()
+    let t = slice_str(t_full, 0, semi).trim()
+    if t.is_empty() || t.len() > 16 { return .None }
+    let val: u64 = 0
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        let d: u64 = if b >= 48 && b <= 57 { (b - 48).to_u64() }
+        else if b >= 65 && b <= 70 { (b - 55).to_u64() }
+        else if b >= 97 && b <= 102 { (b - 87).to_u64() }
+        else { return .None }
+        val = (val << 4) | d
+    }
+    .Some(val)
+}
+
+priv fn send_http_reply(conn: std.os.Fd, status: u16, content_type: str, body: [u8]) needs { std.sys.Net } {
+    let tx = std.bytes.Bytes.with_capacity(body.len() + 320)
+    tx.push_str("HTTP/1.1 $status ${status_reason(status)}\r\n")
+    tx.push_str("Content-Type: $content_type\r\n")
+    tx.push_str("Content-Length: ${body.len()}\r\n")
+    tx.push_str("X-Content-Type-Options: nosniff\r\n")
+    if content_type.starts_with("image/svg+xml") {
+        tx.push_str("Content-Security-Policy: sandbox\r\n")
+    }
+    tx.push_str("Connection: close\r\n\r\n")
+    tx.push_bytes(body)
+    let total = tx.len()
+    loop (sent: u64 = 0) {
+        if sent >= total { break }
+        match try std.sys.Net.send_from(conn, tx, sent) {
+            .Ok(0) => break
+            .Ok(n) => continue(sent + n)
+            .Err(_) => break
+        }
+    }
+}
+
+priv fn send_http_err(conn: std.os.Fd, status: u16, msg: str) needs { std.sys.Net } {
+    let clean = msg.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", " ").replace("\r", " ")
+    let body = std.bytes.of_str("{\"error\":\"$clean\"}\n")
+    send_http_reply(conn, status, "application/json; charset=utf-8", body.view_of())
+}
+
+/// RFC 9112 §9.6 graceful tear-down after an early `400`/`413`/`431` rejection before the full
+/// request body was read. Half-closes the write side (`SHUT_WR`) so the client receives TCP FIN
+/// right after the error response, then drains remaining client bytes for at most 150 ms / 4 MiB
+/// before closing so Windows TCP does not emit RST while unread bytes sit in the recv buffer.
+priv fn graceful_close_after_error(move conn: std.os.Fd) needs { std.sys.Net, std.tasks.Tasks } {
+    match try std.sys.Net.shutdown_write(conn) {
+        .Ok(()) => {}
+        .Err(_) => {}
+    }
+    match try {
+        with_timeout(std.time.Duration { ns: EARLY_CLOSE_DRAIN_NS }) {
+            let sink = std.bytes.Bytes.with_capacity(4096)
+            loop (reads: u32 = 0) {
+                if reads >= EARLY_CLOSE_MAX_READS { break }
+                sink.clear()
+                match try std.sys.Net.recv_upto(conn, mut sink, 4096) {
+                    .Ok(0) => break
+                    .Ok(_) => continue(reads + 1)
+                    .Err(_) => break
+                }
+            }
+        }
+    } {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+    std.sys.Net.close_quiet(move conn)
+}
+
+/// Read RFC 9112 §7.1 chunked trailer section and require the terminating empty CRLF line.
+priv fn read_chunked_trailer(conn: std.os.Fd, mut rx: std.bytes.Bytes, start_pos: u64) -> Result<(), (u16, str)> needs { std.sys.Net } {
+    let pos = start_pos
+    loop (t_lines: u32 = 0) {
+        if t_lines >= 128 { return .Err((400, "too many chunked trailer headers")) }
+        let te: u64 = loop (r: u32 = 0) {
+            match find_crlf(rx.view_of(), pos) {
+                .Some(e) => break e
+                .None => {
+                    if rx.len() - start_pos > MAX_HEADER_BYTES || r >= 1024 {
+                        return .Err((400, "malformed or oversized chunked trailer"))
+                    }
+                    match try std.sys.Net.recv_upto(conn, mut rx, 4096) {
+                        .Ok(0) => return .Err((400, "truncated chunked trailer"))
+                        .Ok(_) => continue(r + 1)
+                        .Err(_) => return .Err((408, "socket read error or timeout"))
+                    }
+                }
+            }
+        }
+        if te == pos {
+            return .Ok(())
+        }
+        pos = te + 2
+        if pos - start_pos > MAX_HEADER_BYTES {
+            return .Err((400, "chunked trailer exceeds 32 KiB limit"))
+        }
+        continue(t_lines + 1)
+    }
+}
+
+/// Decode HTTP/1.1 `Transfer-Encoding: chunked` stream incrementally from `conn` + buffered tail in `rx[pos..]`
+priv fn read_chunked_body(conn: std.os.Fd, mut rx: std.bytes.Bytes, start_pos: u64) -> Result<Vec<u8>, (u16, str)> needs { std.sys.Net } {
+    let out = std.bytes.Bytes.with_capacity(4096)
+    let max_b = bdiag_core.error.MAX_INPUT_BYTES
+    let pos = start_pos
+
+    loop (chunks: u32 = 0) {
+        if chunks >= MAX_RECV_ITERS { return .Err((400, "too many HTTP chunks")) }
+        // Ensure we have the chunk-size CRLF line
+        let line_end: u64 = loop (r: u32 = 0) {
+            match find_crlf(rx.view_of(), pos) {
+                .Some(e) => break e
+                .None => {
+                    if rx.len() - pos > 1024 || r >= 1024 { return .Err((400, "malformed chunk header")) }
+                    match try std.sys.Net.recv_upto(conn, mut rx, 4096) {
+                        .Ok(0) => return .Err((400, "unexpected EOF in chunk header"))
+                        .Ok(_) => continue(r + 1)
+                        .Err(_) => return .Err((408, "socket read error or timeout"))
+                    }
+                }
+            }
+        }
+        let sz_str = match try std.text.from_utf8_slice(rx.view_of()[pos..line_end]) {
+            .Ok(s) => s
+            .Err(_) => return .Err((400, "invalid chunk size encoding"))
+        }
+        let chunk_sz = match parse_hex_u64(sz_str) {
+            .Some(v) => v
+            .None => return .Err((400, "invalid hex chunk size"))
+        }
+        pos = line_end + 2
+        if chunk_sz == 0 {
+            match read_chunked_trailer(conn, mut rx, pos) {
+                .Ok(()) => return .Ok(std.bytes.Bytes.into_vec(move out))
+                .Err(e) => return .Err(e)
+            }
+        }
+        if chunk_sz > max_b || out.len() + chunk_sz > max_b {
+            return .Err((413, "chunked request body exceeds 2 MiB limit"))
+        }
+        let need_end = pos + chunk_sz + 2
+        loop (r: u32 = 0) {
+            if rx.len() >= need_end { break }
+            if r >= MAX_RECV_ITERS { return .Err((400, "incomplete chunk data")) }
+            let rem = need_end - rx.len()
+            let want = if rem > 16_384 { 16_384 } else { rem }
+            match try std.sys.Net.recv_upto(conn, mut rx, want) {
+                .Ok(0) => return .Err((400, "unexpected EOF in chunk data"))
+                .Ok(_) => continue(r + 1)
+                .Err(_) => return .Err((408, "socket read error or timeout"))
+            }
+        }
+        {
+            let v = rx.view_of()
+            if v[pos + chunk_sz] != 13 || v[pos + chunk_sz + 1] != 10 {
+                return .Err((400, "missing CRLF after chunk payload"))
+            }
+            out.push_bytes(v[pos..(pos + chunk_sz)])
+        }
+        pos = need_end
+        if pos > 65_536 {
+            rx.consume(pos)
+            pos = 0
+        }
+        continue(chunks + 1)
+    }
+}
+
+/// Returns `true` when an early `400`/`413`/`431` response was sent before reading the full body,
+/// signaling the worker to run RFC 9112 §9.6 `graceful_close_after_error`.
+priv fn handle_client(conn: std.os.Fd, fonts: bdiag_core.font.FontRegistry) -> bool needs { std.sys.Net } {
+    let rx = std.bytes.Bytes.with_capacity(4096)
+    let hdr_end: Option<u64> = .None
+    let hdr_too_large = false
+
+    loop (reads: u32 = 0) {
+        if reads >= 512 { break }
+        if rx.len() > MAX_HEADER_BYTES {
+            hdr_too_large = true
+            break
+        }
+        let n = try std.sys.Net.recv_upto(conn, mut rx, 4096)
+        match n {
+            .Ok(got) => {
+                if got == 0 { break }
+                match find_header_end(rx.view_of()) {
+                    .Some(end) => {
+                        if end > MAX_HEADER_BYTES { hdr_too_large = true; break }
+                        hdr_end = .Some(end)
+                        break
+                    }
+                    .None => {
+                        if rx.len() > MAX_HEADER_BYTES { hdr_too_large = true; break }
+                        continue(reads + 1)
+                    }
+                }
+            }
+            .Err(_) => break
+        }
+    }
+
+    if hdr_too_large {
+        send_http_err(conn, 431, "request headers exceed 32 KiB limit")
+        return true
+    }
+    let head_len = match hdr_end {
+        .Some(v) => v
+        .None => {
+            if rx.len() > 0 {
+                send_http_err(conn, 400, "incomplete HTTP request headers")
+                return true
+            }
+            return false
+        }
+    }
+
+    let head_bytes = rx.view_of()[0..head_len]
+    let head_str = match try std.text.from_utf8_slice(head_bytes) {
+        .Ok(s) => s
+        .Err(_) => {
+            send_http_err(conn, 400, "HTTP headers are not valid UTF-8")
+            return true
+        }
+    }
+
+    let lines = head_str.lines()
+    if lines.is_empty() {
+        send_http_err(conn, 400, "empty HTTP request line")
+        return true
+    }
+    let req_parts = lines[0].trim().split(" ")
+    if req_parts.len() < 2 {
+        send_http_err(conn, 400, "malformed HTTP request line")
+        return true
+    }
+    let method = req_parts[0].clone()
+    let path = req_parts[1].clone()
+    let content_type = ""
+    let has_content_len = false
+    let content_len: u64 = 0
+    let has_transfer_enc = false
+    let is_chunked = false
+
+    for i in 1..lines.len() {
+        let ln = lines[i].trim()
+        if ln.is_empty() { continue }
+        match try ln.find(":") {
+            .Ok(cpos) => {
+                let k = ascii_lower(slice_str(ln, 0, cpos).trim())
+                let v = slice_str(ln, cpos + 1, ln.len()).trim()
+                if k == "content-type" {
+                    content_type = v
+                } else if k == "content-length" {
+                    let cl_opt: Option<u64> = try std.num.parse_u64(v)
+                    let parsed_cl = match cl_opt {
+                        .Some(n) => n
+                        .None => {
+                            send_http_err(conn, 400, "invalid Content-Length header")
+                            return true
+                        }
+                    }
+                    if has_content_len && parsed_cl != content_len {
+                        send_http_err(conn, 400, "conflicting duplicate Content-Length headers")
+                        return true
+                    }
+                    has_content_len = true
+                    content_len = parsed_cl
+                } else if k == "transfer-encoding" {
+                    if has_transfer_enc {
+                        send_http_err(conn, 400, "duplicate Transfer-Encoding header")
+                        return true
+                    }
+                    has_transfer_enc = true
+                    let vl = ascii_lower(v)
+                    if vl == "chunked" {
+                        is_chunked = true
+                    } else {
+                        send_http_err(conn, 400, "unsupported Transfer-Encoding header")
+                        return true
+                    }
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+
+    // RFC 9112 Section 6.3: reject messages containing BOTH Transfer-Encoding and Content-Length (anti-smuggling)
+    if has_transfer_enc && has_content_len {
+        send_http_err(conn, 400, "conflicting Transfer-Encoding and Content-Length headers")
+        return true
+    }
+
+    let body_vec: Vec<u8> = if is_chunked {
+        match read_chunked_body(conn, mut rx, head_len) {
+            .Ok(v) => v
+            .Err((code, msg)) => {
+                send_http_err(conn, code, msg)
+                return code == 400 || code == 413
+            }
+        }
+    } else {
+        if content_len > bdiag_core.error.MAX_INPUT_BYTES {
+            send_http_err(conn, 413, "request body exceeds 2 MiB limit")
+            return true
+        }
+        let target_total = head_len + content_len
+        loop (reads: u32 = 0) {
+            if rx.len() >= target_total || reads >= MAX_RECV_ITERS { break }
+            let rem = target_total - rx.len()
+            let chunk = if rem > 16_384 { 16_384 } else { rem }
+            match try std.sys.Net.recv_upto(conn, mut rx, chunk) {
+                .Ok(0) => break
+                .Ok(_) => continue(reads + 1)
+                .Err(_) => {
+                    send_http_err(conn, 408, "request body read error or timeout")
+                    return false
+                }
+            }
+        }
+        if rx.len() < target_total {
+            send_http_err(conn, 400, "truncated request body")
+            return true
+        }
+        let out_b = std.bytes.Bytes.with_capacity(content_len)
+        out_b.push_bytes(rx.view_of()[head_len..target_total])
+        std.bytes.Bytes.into_vec(move out_b)
+    }
+
+    let reply = bdiag_core.kroki.handle_request(method, path, content_type, body_vec.view_of(), fonts)
+    send_http_reply(conn, reply.status, reply.content_type, reply.body.view_of())
+    false
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let port: u16 = 8000
+        let max_requests: u64 = 0 // 0 = serve forever
+        let font_paths: Vec<str> = []
+
+        loop (idx: u64 = 0) {
+            if idx >= args.len() { break }
+            let a = args[idx].clone()
+            if a == "--help" || a == "-h" {
+                std.sys.Stdio.eprintln("bdiag-server $VERSION — Concurrent Kroki-compatible HTTP/1.1 renderer (127.0.0.1, TLS via reverse proxy)")
+                std.sys.Stdio.eprintln("usage: bdiag-server [--port 8000] [--font FILE.ttf|otf|woff|woff2]... [--max-requests N]")
+                return 0
+            } else if a == "--port" || a == "-p" {
+                if idx + 1 >= args.len() { std.sys.Stdio.eprintln("missing value for $a"); return 2 }
+                let raw_p = args[idx + 1]
+                let p_opt: Option<u64> = try std.num.parse_u64(raw_p)
+                let parsed = match p_opt {
+                    .Some(v) if v >= 1 && v <= 65535 => v.to_u16()
+                    _ => {
+                        std.sys.Stdio.eprintln("invalid --port '$raw_p': must be 1..65535")
+                        return 2
+                    }
+                }
+                port = parsed
+                continue(idx + 2)
+            } else if a == "--max-requests" {
+                if idx + 1 >= args.len() { std.sys.Stdio.eprintln("missing value for --max-requests"); return 2 }
+                let mr_opt: Option<u64> = try std.num.parse_u64(args[idx + 1])
+                match mr_opt {
+                    .Some(v) => max_requests = v
+                    .None => { std.sys.Stdio.eprintln("invalid --max-requests"); return 2 }
+                }
+                continue(idx + 2)
+            } else if a == "--font" {
+                if idx + 1 >= args.len() { std.sys.Stdio.eprintln("missing value for --font"); return 2 }
+                font_paths.push(args[idx + 1].clone())
+                continue(idx + 2)
+            } else {
+                std.sys.Stdio.eprintln("unknown flag: $a")
+                return 2
+            }
+        }
+
+        let fonts = bdiag_core.font.FontRegistry.with_builtin()
+        for fi in 0..font_paths.len() {
+            let fp = font_paths[fi]
+            let fbytes = match try std.sys.Fs.read_regular_bounded(fp, bdiag_core.font.MAX_FONT_UNPACKED_BYTES) {
+                .Ok(b) => b
+                .Err(_) => {
+                    std.sys.Stdio.eprintln("io error: cannot read font '$fp'")
+                    return 1
+                }
+            }
+            match try bdiag_core.font.FontRegistry.register_font(mut fonts, fp, fbytes.view_of()) {
+                .Ok(_) => {}
+                .Err(e) => {
+                    std.sys.Stdio.eprintln(bdiag_core.error.EngineError.message(e))
+                    return 4
+                }
+            }
+        }
+
+        let addr = std.sys.SocketAddr.localhost(port)
+        let listener = match try std.sys.Net.listen(addr, std.sys.ListenOptions {}) {
+            .Ok(l) => l
+            .Err(_) => {
+                std.sys.Stdio.eprintln("io error: failed to bind 127.0.0.1:$port")
+                return 1
+            }
+        }
+        let bound_port = std.sys.Net.local_port(listener) ?? port
+        std.sys.Stdio.eprintln("bdiag-server $VERSION listening on http://127.0.0.1:$bound_port (8 workers, 10s timeout, TLS delegated to reverse proxy)")
+
+        let shared_fonts = std.sync.Shared.new(move fonts)
+        let ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(64)
+
+        scope {
+            let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+            for _ in 0..8u64 {
+                let t = fork {
+                    let sf = shared_fonts.share()
+                    loop {
+                        let conn = ch.recv() catch { std.sync.ChannelClosed { .. } => break }
+                        let early_reject = match try {
+                            with_timeout(std.time.Duration { ns: REQUEST_TIMEOUT_NS }) {
+                                sf.with { f => handle_client(conn, f) }
+                            }
+                        } {
+                            .Ok(v) => v
+                            .Err(_) => false
+                        }
+                        if early_reject {
+                            graceful_close_after_error(move conn)
+                        } else {
+                            std.sys.Net.close_quiet(move conn)
+                        }
+                        continue
+                    }
+                    std.sync.Shared.release(move sf)
+                }
+                workers.push_linear(move t)
+            }
+
+            loop (handled: u64 = 0) {
+                if max_requests > 0 && handled >= max_requests { break }
+                match try std.sys.Net.accept(listener) {
+                    .Ok(conn) => {
+                        match ch.send(move conn) {
+                            .Ok(()) => continue(handled + 1)
+                            .Err(se) => {
+                                match move se {
+                                    .Full { item } => {
+                                        std.sys.Net.close_quiet(move item)
+                                        continue(handled)
+                                    }
+                                    .Closed { item } => {
+                                        std.sys.Net.close_quiet(move item)
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .Err(_) => continue(handled)
+                }
+            }
+            std.sync.Channel.close(ch)
+            std.Vec.drain_with(move workers) { move t => std.tasks.Task.join_ok(move t) }
+        }
+
+        std.sync.Channel.close_drain(move ch) { move fd => std.sys.Net.close_quiet(move fd) }
+        std.sync.Shared.release(move shared_fonts)
+        std.sys.Net.close_quiet(move listener)
+        0
+    }
+}

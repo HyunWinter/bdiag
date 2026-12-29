@@ -1,0 +1,12 @@
+Package {
+    name: "bdiag_core"
+    src: "."
+    deps: [
+        Dep { name: "color", source: .Blood }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "math.tex", source: .Blood }
+        Dep { name: "woff", source: .Git { url: "https://github.com/adonm/blood-woff.git", tag: "v0.1.2" } }
+    ]
+    caps: []
+    test_caps: []
+}

@@ -1,0 +1,104 @@
+namespace bdiag_core.str_map
+
+// Pure-Blood deterministic string -> u64 hash table (FNV-1a 64-bit, open addressing).
+// Avoids `std.crypto.SipKey` so `bdiag_core` has ZERO dependency on unaudited `std.crypto`,
+// while remaining 100% deterministic across Native and Wasm32 (`caps: []`).
+
+priv struct Slot {
+    used: bool
+    hash: u64
+    key: str
+    val: u64
+}
+
+pub struct StrMap {
+    slots: Vec<Slot>
+    count: u64
+}
+
+@overflow(wrap)
+priv fn fnv1a_64(s: str) -> u64 {
+    let h: u64 = 14695981039346656037
+    for i in 0..s.len() {
+        h = (h ^ s.byte(i).to_u64()) * 1099511628211
+    }
+    // Mix avalanche
+    h ^= h >> 33
+    h *= 0xFF51AFD7ED558CCD
+    h ^= h >> 33
+    h
+}
+
+priv fn make_slots(cap: u64) -> Vec<Slot> {
+    let v: Vec<Slot> = Vec.with_capacity(cap)
+    for _ in 0..cap {
+        v.push(Slot { used: false, hash: 0, key: "", val: 0 })
+    }
+    v
+}
+
+pub fn StrMap.new() -> StrMap {
+    StrMap { slots: make_slots(16), count: 0 }
+}
+
+priv fn grow(mut m: StrMap) {
+    let old_cap = m.slots.len()
+    let new_cap = if old_cap < 16 { 16 } else { old_cap * 2 }
+    let new_slots = make_slots(new_cap)
+    let mask = new_cap - 1
+    for i in 0..old_cap {
+        if !m.slots[i].used { continue }
+        let h = m.slots[i].hash
+        let k = m.slots[i].key.clone()
+        let v = m.slots[i].val
+        let idx = h & mask
+        loop (pos: u64 = idx, steps: u64 = 0) {
+            if steps >= new_cap { break }
+            if !new_slots[pos].used {
+                new_slots[pos] = Slot { used: true, hash: h, key: move k, val: v }
+                break
+            }
+            continue((pos + 1) & mask, steps + 1)
+        }
+    }
+    m.slots = move new_slots
+}
+
+pub fn StrMap.insert(mut m: StrMap, key: str, val: u64) {
+    if (m.count + 1) * 10 >= m.slots.len() * 7 {
+        grow(mut m)
+    }
+    let cap = m.slots.len()
+    let mask = cap - 1
+    let h = fnv1a_64(key)
+    let idx = h & mask
+    loop (pos: u64 = idx, steps: u64 = 0) {
+        if steps >= cap { return }
+        if !m.slots[pos].used {
+            m.slots[pos] = Slot { used: true, hash: h, key: key.clone(), val }
+            m.count += 1
+            return
+        }
+        if m.slots[pos].hash == h && m.slots[pos].key == key {
+            m.slots[pos].val = val
+            return
+        }
+        continue((pos + 1) & mask, steps + 1)
+    }
+}
+
+pub fn StrMap.get(m: StrMap, key: str) -> Option<u64> {
+    let cap = m.slots.len()
+    if cap == 0 || m.count == 0 { return .None }
+    let mask = cap - 1
+    let h = fnv1a_64(key)
+    let idx = h & mask
+    loop (pos: u64 = idx, steps: u64 = 0) {
+        if steps >= cap { return .None }
+        if !m.slots[pos].used { return .None }
+        if m.slots[pos].hash == h && m.slots[pos].key == key {
+            return .Some(m.slots[pos].val)
+        }
+        continue((pos + 1) & mask, steps + 1)
+    }
+}

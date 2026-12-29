@@ -1,0 +1,1156 @@
+﻿namespace bdiag_core.dsl_diagrams
+
+// Structured parsers & layouts for:
+//   - State (`stateDiagram`, `stateDiagram-v2`: `state "Lbl" as id`, `<<choice>>`/`<<fork>>`/`<<join>>`, composite states)
+//   - Class (`classDiagram`, `classDiagram-v2`: generics `~T~`->`<T>`, stereotypes, compartments, multiplicity, namespaces)
+//   - ER (`erDiagram`: full crow's foot cardinality `||`, `|o`, `}|`, `}o`, identifying/non-identifying, entity blocks)
+//   - Gantt (`gantt`: visible section headers, real ISO date axis, `done`/`active`/`crit` colors, clean `after id` deps, milestones)
+//   - Pie (`pie`: exact decimal `showData`, zero-value slice support, NaN/Inf guards, `SemanticMeta` registration)
+//   - LaTeX Math (`tex`: `pkg/math/tex` Appendix G -> Scene IR)
+
+priv fn slice_str(src: str, start: u64, end: u64) -> str {
+    if start >= end || end > src.len() { return "" }
+    let b = std.bytes.Bytes.with_capacity(end - start)
+    for i in start..end { b.push_byte(src.byte(i)) }
+    b.to_str() ?? ""
+}
+
+priv fn strip_quotes(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2 && ((t.byte(0) == 34 && t.byte(t.len() - 1) == 34) || (t.byte(0) == 39 && t.byte(t.len() - 1) == 39)) {
+        return slice_str(t, 1, t.len() - 1)
+    }
+    t
+}
+
+/// Convert Mermaid paired generic syntax `List~int~` -> `List<int>` cleanly
+priv fn format_generics(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let depth: u32 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 126 { // '~'
+            if depth == 0 {
+                out.push_byte(60) // '<'
+                depth = 1
+            } else {
+                out.push_byte(62) // '>'
+                depth = 0
+            }
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// 1. State Diagram (`stateDiagram` / `stateDiagram-v2`)
+pub fn parse_state(src: str) -> bdiag_core.graph_ir.Graph fails { bdiag_core.error.EngineError } {
+    let g = bdiag_core.graph_ir.Graph.new(.TB)
+    let lines = src.lines()
+    let started = false
+    let start_cnt: u32 = 0
+    let end_cnt: u32 = 0
+    let sg_stack: Vec<u32> = []
+    let in_multiline_note = false
+    let pending_edges: Vec<(str, str, str, Option<u32>)> = []
+
+    for i in 0..lines.len() {
+        let ln = lines[i].trim()
+        if ln.is_empty() || ln.starts_with("%%") || ln == "--" { continue }
+        if !started {
+            if ln == "stateDiagram" || ln == "stateDiagram-v2" { started = true; continue }
+            fail .ParseError((i + 1).to_u32(), 1, "expected 'stateDiagram' or 'stateDiagram-v2'")
+        }
+        if in_multiline_note {
+            if ln == "end note" { in_multiline_note = false }
+            continue
+        }
+        if ln.starts_with("note ") || ln.starts_with("Note ") {
+            if !ln.contains(":") { in_multiline_note = true }
+            continue
+        }
+        if ln == "end note" { continue }
+
+        if ln.starts_with("direction ") {
+            let d = slice_str(ln, 10, ln.len()).trim()
+            if d == "LR" { g.direction = .LR }
+            else if d == "RL" { g.direction = .RL }
+            else if d == "BT" { g.direction = .BT }
+            else if d == "TB" || d == "TD" { g.direction = .TB }
+            continue
+        }
+        if ln == "}" {
+            if sg_stack.is_empty() {
+                fail .ParseError((i + 1).to_u32(), 1, "unexpected '}' without matching composite state")
+            }
+            let _ = sg_stack.pop() catch { std.NotFound { .. } => 0 }
+            continue
+        }
+        let cur_sg: Option<u32> = if sg_stack.is_empty() { .None } else { .Some(sg_stack[sg_stack.len() - 1]) }
+
+        if ln.starts_with("state ") {
+            let rest = slice_str(ln, 6, ln.len()).trim()
+            if rest.ends_with("{") {
+                if sg_stack.len().to_u32() >= bdiag_core.error.MAX_NESTING_DEPTH {
+                    fail .LimitExceeded("state nesting exceeds MAX_NESTING_DEPTH (32)")
+                }
+                let head_part = slice_str(rest, 0, rest.len() - 1).trim()
+                let sg_id = strip_quotes(head_part)
+                let sg_title = sg_id.clone()
+                match try head_part.find(" as ") {
+                    .Ok(apos) => {
+                        sg_title = strip_quotes(slice_str(head_part, 0, apos).trim())
+                        sg_id = strip_quotes(slice_str(head_part, apos + 4, head_part.len()).trim())
+                    }
+                    .Err(_) => {}
+                }
+                let idx = g.subgraphs.len().to_u32()
+                g.subgraphs.push(bdiag_core.graph_ir.GSubgraph {
+                    id: move sg_id,
+                    title: move sg_title,
+                    parent: cur_sg,
+                    direction: .None,
+                    bbox: bdiag_core.scene.Rect.new(0.0, 0.0, 0.0, 0.0),
+                })
+                sg_stack.push(idx)
+                continue
+            }
+            if rest.contains("<<choice>>") || rest.contains("<<fork>>") || rest.contains("<<join>>") {
+                let st_shape: bdiag_core.graph_ir.NodeShape = if rest.contains("<<choice>>") { .Diamond } else { .ForkBar }
+                let cleaned = rest.replace("<<choice>>", "").replace("<<fork>>", "").replace("<<join>>", "").trim()
+                match try cleaned.find(" as ") {
+                    .Ok(apos) => {
+                        let lbl = strip_quotes(slice_str(cleaned, 0, apos).trim())
+                        let sid = slice_str(cleaned, apos + 4, cleaned.len()).trim()
+                        let _ = bdiag_core.graph_ir.Graph.ensure_node(mut g, sid, lbl, st_shape, cur_sg)?
+                    }
+                    .Err(_) => {
+                        let _ = bdiag_core.graph_ir.Graph.ensure_node(mut g, cleaned, "", st_shape, cur_sg)?
+                    }
+                }
+                continue
+            }
+            match try rest.find(" as ") {
+                .Ok(apos) => {
+                    let lbl = strip_quotes(slice_str(rest, 0, apos).trim())
+                    let sid = slice_str(rest, apos + 4, rest.len()).trim()
+                    let _ = bdiag_core.graph_ir.Graph.ensure_node(mut g, sid, lbl, .Rounded, cur_sg)?
+                    continue
+                }
+                .Err(_) => {}
+            }
+        }
+
+        match try ln.find("-->") {
+            .Ok(pos) => {
+                let lhs = slice_str(ln, 0, pos).trim()
+                let rest = slice_str(ln, pos + 3, ln.len()).trim()
+                let colon = rest.find(":") ?? rest.len()
+                let rhs = slice_str(rest, 0, colon).trim()
+                let lbl = if colon + 1 < rest.len() { slice_str(rest, colon + 1, rest.len()).trim() } else { "" }
+                if !lhs.is_empty() && !rhs.is_empty() {
+                    pending_edges.push((lhs, rhs, lbl, cur_sg))
+                }
+            }
+            .Err(_) => {
+                match try ln.find(":") {
+                    .Ok(cpos) => {
+                        let sid = slice_str(ln, 0, cpos).trim()
+                        let desc = slice_str(ln, cpos + 1, ln.len()).trim()
+                        if !sid.is_empty() && !sid.contains(" ") {
+                            let idx = bdiag_core.graph_ir.Graph.ensure_node(mut g, sid, sid, .Rounded, cur_sg)?
+                            if !desc.is_empty() { g.nodes[idx.to_u64()].extra_lines.push(desc) }
+                        }
+                    }
+                    .Err(_) => {}
+                }
+            }
+        }
+    }
+
+    if !sg_stack.is_empty() {
+        fail .ParseError(lines.len().to_u32(), 1, "unclosed composite state block")
+    }
+
+    // Pass 1: materialize edges inside composite states first so composite subgraphs have child nodes
+    let sg_id_map = bdiag_core.str_map.StrMap.new()
+    for si in 0..g.subgraphs.len() {
+        bdiag_core.str_map.StrMap.insert(mut sg_id_map, g.subgraphs[si].id, si)
+    }
+
+    // Resolve non-composite endpoints first
+    for pass in 0..2u64 {
+        for ei in 0..pending_edges.len() {
+            let (lhs, rhs, lbl, cur_sg) = pending_edges[ei]
+            let lhs_is_sg = bdiag_core.str_map.StrMap.get(sg_id_map, lhs) is .Some(_)
+            let rhs_is_sg = bdiag_core.str_map.StrMap.get(sg_id_map, rhs) is .Some(_)
+            if pass == 0 && (lhs_is_sg || rhs_is_sg) { continue }
+            if pass == 1 && !lhs_is_sg && !rhs_is_sg { continue }
+
+            let sid = if lhs == "[*]" {
+                start_cnt += 1
+                bdiag_core.graph_ir.Graph.ensure_node(mut g, "__start_$start_cnt", "", .StartDot, cur_sg)?
+            } else {
+                match bdiag_core.str_map.StrMap.get(sg_id_map, lhs) {
+                    .Some(sgi) => {
+                        // Connect outgoing edge from composite state to its last member node (avoids duplicate Active node!)
+                        let found_child: Option<u32> = .None
+                        for ni in 0..g.nodes.len() {
+                            match g.nodes[ni].subgraph {
+                                .Some(nsg) if nsg.to_u64() == sgi => found_child = .Some(ni.to_u32())
+                                _ => {}
+                            }
+                        }
+                        match found_child {
+                            .Some(cid) => cid
+                            .None => bdiag_core.graph_ir.Graph.ensure_node(mut g, lhs, g.subgraphs[sgi].title, .Rounded, .Some(sgi.to_u32()))?
+                        }
+                    }
+                    .None => bdiag_core.graph_ir.Graph.ensure_node(mut g, lhs, lhs, .Rounded, cur_sg)?
+                }
+            }
+
+            let did = if rhs == "[*]" {
+                end_cnt += 1
+                bdiag_core.graph_ir.Graph.ensure_node(mut g, "__end_$end_cnt", "", .EndDot, cur_sg)?
+            } else {
+                match bdiag_core.str_map.StrMap.get(sg_id_map, rhs) {
+                    .Some(sgi) => {
+                        // Connect incoming edge into composite state to its first member node
+                        let found_child: Option<u32> = .None
+                        for ni in 0..g.nodes.len() {
+                            match g.nodes[ni].subgraph {
+                                .Some(nsg) if nsg.to_u64() == sgi => {
+                                    found_child = .Some(ni.to_u32())
+                                    break
+                                }
+                                _ => {}
+                            }
+                        }
+                        match found_child {
+                            .Some(cid) => cid
+                            .None => bdiag_core.graph_ir.Graph.ensure_node(mut g, rhs, g.subgraphs[sgi].title, .Rounded, .Some(sgi.to_u32()))?
+                        }
+                    }
+                    .None => bdiag_core.graph_ir.Graph.ensure_node(mut g, rhs, rhs, .Rounded, cur_sg)?
+                }
+            }
+            bdiag_core.graph_ir.Graph.add_edge(mut g, sid, did, lbl, .Solid, .None, .Normal)?
+        }
+    }
+
+    if g.nodes.is_empty() { fail .ParseError(1, 1, "stateDiagram has no states") }
+    g
+}
+
+/// Extract `(class_name, multiplicity)` from a class relation endpoint like `Scene "1"` or `"many" Renderer`
+priv fn parse_class_endpoint(tok: str) -> (str, str) {
+    let t = tok.trim()
+    let mult = ""
+    let cname = ""
+    // Extract quoted multiplicity if present
+    match try t.find("\"") {
+        .Ok(q1) => {
+            match try t.find_from("\"", q1 + 1) {
+                .Ok(q2) => {
+                    mult = slice_str(t, q1 + 1, q2).trim()
+                    let before = slice_str(t, 0, q1).trim()
+                    let after = slice_str(t, q2 + 1, t.len()).trim()
+                    cname = if !before.is_empty() { before } else { after }
+                }
+                .Err(_) => cname = strip_quotes(t)
+            }
+        }
+        .Err(_) => cname = t
+    }
+    (format_generics(cname), mult)
+}
+
+priv fn add_class_member(mut g: bdiag_core.graph_ir.Graph, cid: u32, raw_line: str) {
+    let ln = format_generics(raw_line.trim())
+    if ln.is_empty() { return }
+    let ui = cid.to_u64()
+    if ln.starts_with("<<") && ln.ends_with(">>") {
+        g.nodes[ui].stereotype = ln
+    } else if ln.contains("(") {
+        g.nodes[ui].method_lines.push(ln)
+    } else {
+        g.nodes[ui].extra_lines.push(ln)
+    }
+}
+
+/// 2. Class Diagram (`classDiagram` / `classDiagram-v2`)
+pub fn parse_class(src: str) -> bdiag_core.graph_ir.Graph fails { bdiag_core.error.EngineError } {
+    let g = bdiag_core.graph_ir.Graph.new(.TB)
+    let lines = src.lines()
+    let started = false
+    let in_class: Option<u32> = .None
+    let cur_ns: Option<u32> = .None
+
+    for i in 0..lines.len() {
+        let ln = lines[i].trim()
+        if ln.is_empty() || ln.starts_with("%%") { continue }
+        if !started {
+            if ln == "classDiagram" || ln == "classDiagram-v2" { started = true; continue }
+            fail .ParseError((i + 1).to_u32(), 1, "expected 'classDiagram' header")
+        }
+        if ln.starts_with("direction ") {
+            let d = slice_str(ln, 10, ln.len()).trim()
+            if d == "LR" { g.direction = .LR }
+            else if d == "RL" { g.direction = .RL }
+            else if d == "BT" { g.direction = .BT }
+            continue
+        }
+        if ln == "}" {
+            if in_class is .Some(_) { in_class = .None }
+            else if cur_ns is .Some(_) { cur_ns = .None }
+            continue
+        }
+        match in_class {
+            .Some(cid) => {
+                add_class_member(mut g, cid, ln)
+                continue
+            }
+            .None => {}
+        }
+        if ln.starts_with("namespace ") && ln.ends_with("{") {
+            let nname = slice_str(ln, 10, ln.len() - 1).trim()
+            let idx = g.subgraphs.len().to_u32()
+            g.subgraphs.push(bdiag_core.graph_ir.GSubgraph {
+                id: nname.clone(),
+                title: move nname,
+                parent: .None,
+                direction: .None,
+                bbox: bdiag_core.scene.Rect.new(0.0, 0.0, 0.0, 0.0),
+            })
+            cur_ns = .Some(idx)
+            continue
+        }
+        if ln.starts_with("class ") {
+            let rest = slice_str(ln, 6, ln.len()).trim()
+            let opens = rest.ends_with("{")
+            let cname = format_generics(if opens { slice_str(rest, 0, rest.len() - 1).trim() } else { rest })
+            let cid = bdiag_core.graph_ir.Graph.ensure_node(mut g, cname, cname, .ClassBox, cur_ns)?
+            if opens { in_class = .Some(cid) }
+            continue
+        }
+
+        let rels: [str; 14] = ["<|--", "--|>", "<|..", "..|>", "*--", "--*", "o--", "--o", "<--", "<..", "-->", "..>", "--", ".."]
+        let matched = for ri in 0..14u64 {
+            let rel = rels[ri]
+            match try ln.find(rel) {
+                .Ok(pos) => {
+                    let (lhs, smult) = parse_class_endpoint(slice_str(ln, 0, pos))
+                    let rhs_full = slice_str(ln, pos + rel.len(), ln.len()).trim()
+                    let colon = rhs_full.find(":") ?? rhs_full.len()
+                    let (rhs, dmult) = parse_class_endpoint(slice_str(rhs_full, 0, colon))
+                    let lbl = if colon + 1 < rhs_full.len() { slice_str(rhs_full, colon + 1, rhs_full.len()).trim() } else { "" }
+                    if !lhs.is_empty() && !rhs.is_empty() {
+                        let s = bdiag_core.graph_ir.Graph.ensure_node(mut g, lhs, lhs, .ClassBox, cur_ns)?
+                        let d = bdiag_core.graph_ir.Graph.ensure_node(mut g, rhs, rhs, .ClassBox, cur_ns)?
+                        let st: bdiag_core.graph_ir.EdgeStyle = if ri == 2 || ri == 3 || ri == 9 || ri == 11 || ri == 13 { .Dashed } else { .Solid }
+                        let sa: bdiag_core.graph_ir.ArrowKind =
+                            if ri == 0 || ri == 2 { .HollowTriangle }
+                            else if ri == 4 { .Diamond }
+                            else if ri == 6 { .HollowDiamond }
+                            else if ri == 8 || ri == 9 { .Normal }
+                            else { .None }
+                        let da: bdiag_core.graph_ir.ArrowKind =
+                            if ri == 1 || ri == 3 { .HollowTriangle }
+                            else if ri == 5 { .Diamond }
+                            else if ri == 7 { .HollowDiamond }
+                            else if ri == 10 || ri == 11 { .Normal }
+                            else { .None }
+                        bdiag_core.graph_ir.Graph.add_edge_with_mult(mut g, s, d, lbl, smult, dmult, st, sa, da)?
+                        break true
+                    }
+                }
+                .Err(_) => {}
+            }
+        } else { false }
+
+        if !matched {
+            match try ln.find(":") {
+                .Ok(cpos) => {
+                    let cname = format_generics(slice_str(ln, 0, cpos).trim())
+                    let member = slice_str(ln, cpos + 1, ln.len()).trim()
+                    if !cname.is_empty() && !member.is_empty() && !cname.contains(" ") {
+                        let cid = bdiag_core.graph_ir.Graph.ensure_node(mut g, cname, cname, .ClassBox, cur_ns)?
+                        add_class_member(mut g, cid, member)
+                    }
+                }
+                .Err(_) => {}
+            }
+        }
+    }
+    if g.nodes.is_empty() { fail .ParseError(1, 1, "classDiagram has no classes") }
+    g
+}
+
+priv fn tokenize_quoted(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = line.len()
+    let i: u64 = 0
+    loop (pos: u64 = i) {
+        if pos >= n { break }
+        let b = line.byte(pos)
+        if b == 32 || b == 9 || b == 13 { continue(pos + 1) }
+        if b == 34 {
+            let end = for k in (pos + 1)..n {
+                if line.byte(k) == 34 { break k }
+            } else { n }
+            let next_p = if end < n { end + 1 } else { n }
+            out.push(slice_str(line, pos, next_p))
+            continue(next_p)
+        }
+        let end = for k in pos..n {
+            let c = line.byte(k)
+            if c == 32 || c == 9 || c == 13 { break k }
+        } else { n }
+        out.push(slice_str(line, pos, end))
+        continue(end)
+    }
+    out
+}
+
+priv fn parse_er_left_arrow(rel: str) -> bdiag_core.graph_ir.ArrowKind {
+    if rel.starts_with("||") { .CrowOneOnly }
+    else if rel.starts_with("|o") || rel.starts_with("o|") { .CrowZeroOne }
+    else if rel.starts_with("}|") { .CrowOneMany }
+    else if rel.starts_with("}o") { .CrowZeroMany }
+    else if rel.starts_with("}") { .CrowMany }
+    else { .CrowOne }
+}
+
+priv fn parse_er_right_arrow(rel: str) -> bdiag_core.graph_ir.ArrowKind {
+    if rel.ends_with("||") { .CrowOneOnly }
+    else if rel.ends_with("o|") || rel.ends_with("|o") { .CrowZeroOne }
+    else if rel.ends_with("|{") { .CrowOneMany }
+    else if rel.ends_with("o{") { .CrowZeroMany }
+    else if rel.ends_with("{") { .CrowMany }
+    else { .CrowOne }
+}
+
+priv fn is_er_rel_token(rel: str) -> bool {
+    (rel.contains("--") || rel.contains("..")) && (rel.contains("|") || rel.contains("o") || rel.contains("{") || rel.contains("}"))
+}
+
+/// 3. Entity Relationship Diagram (`erDiagram`)
+pub fn parse_er(src: str) -> bdiag_core.graph_ir.Graph fails { bdiag_core.error.EngineError } {
+    let g = bdiag_core.graph_ir.Graph.new(.LR)
+    let lines = src.lines()
+    let started = false
+    let in_ent: Option<u32> = .None
+
+    for i in 0..lines.len() {
+        let ln = lines[i].trim()
+        if ln.is_empty() || ln.starts_with("%%") { continue }
+        if !started {
+            if ln == "erDiagram" { started = true; continue }
+            fail .ParseError((i + 1).to_u32(), 1, "expected 'erDiagram' header")
+        }
+        if ln.starts_with("direction ") {
+            let d = slice_str(ln, 10, ln.len()).trim()
+            if d == "TB" || d == "TD" { g.direction = .TB }
+            else if d == "LR" { g.direction = .LR }
+            continue
+        }
+        if ln.starts_with("title ") {
+            g.title = slice_str(ln, 6, ln.len()).trim()
+            continue
+        }
+        if ln == "}" { in_ent = .None; continue }
+        match in_ent {
+            .Some(eid) => {
+                g.nodes[eid.to_u64()].extra_lines.push(ln)
+                continue
+            }
+            .None => {}
+        }
+        if ln.ends_with("{") {
+            let ename = strip_quotes(slice_str(ln, 0, ln.len() - 1).trim())
+            let eid = bdiag_core.graph_ir.Graph.ensure_node(mut g, ename, ename, .ErTable, .None)?
+            in_ent = .Some(eid)
+            continue
+        }
+        let colon = ln.find(":") ?? ln.len()
+        let head_part = slice_str(ln, 0, colon).trim()
+        let lbl = if colon + 1 < ln.len() { strip_quotes(slice_str(ln, colon + 1, ln.len()).trim()) } else { "" }
+        let clean_toks = tokenize_quoted(head_part)
+        if clean_toks.len() >= 3 && is_er_rel_token(clean_toks[1]) {
+            let lhs = strip_quotes(clean_toks[0])
+            let rel = clean_toks[1]
+            let rhs = strip_quotes(clean_toks[2])
+            let is_dashed = rel.contains("..")
+            let sa = parse_er_left_arrow(rel)
+            let da = parse_er_right_arrow(rel)
+            let s = bdiag_core.graph_ir.Graph.ensure_node(mut g, lhs, lhs, .ErTable, .None)?
+            let d = bdiag_core.graph_ir.Graph.ensure_node(mut g, rhs, rhs, .ErTable, .None)?
+            bdiag_core.graph_ir.Graph.add_edge(mut g, s, d, lbl, if is_dashed { .Dashed } else { .Solid }, sa, da)?
+        }
+    }
+    if g.nodes.is_empty() { fail .ParseError(1, 1, "erDiagram has no entities") }
+    g
+}
+
+@derive(Copy, Eq)
+priv enum GanttStatus { Normal, Done, Active, Crit }
+
+priv struct GanttTask {
+    name: str
+    section: str
+    start_day: f32
+    dur_days: f32
+    is_milestone: bool
+    status: GanttStatus
+    dep_idx: Option<u64>
+}
+
+/// Convert civil YYYY-MM-DD to days since epoch (Howard Hinnant's algorithm)
+priv fn parse_iso_date_days(tok: str) -> Option<i64> {
+    let t = tok.trim()
+    if t.len() != 10 || t.byte(4) != 45 || t.byte(7) != 45 { return .None }
+    let y_opt: Option<i64> = try std.num.parse_i64(slice_str(t, 0, 4))
+    let m_opt: Option<i64> = try std.num.parse_i64(slice_str(t, 5, 7))
+    let d_opt: Option<i64> = try std.num.parse_i64(slice_str(t, 8, 10))
+    let y = match y_opt { .Some(v) => v, .None => return .None }
+    let m = match m_opt { .Some(v) => v, .None => return .None }
+    let d = match d_opt { .Some(v) => v, .None => return .None }
+    if y < 1970 || y > 2100 || m < 1 || m > 12 || d < 1 || d > 31 { return .None }
+    let yy = if m <= 2 { y - 1 } else { y }
+    let era = yy / 400
+    let yoe = yy - era * 400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    .Some(era * 146097 + doe - 719468)
+}
+
+priv fn format_iso_date_from_days(z_in: i64) -> str {
+    let z = z_in + 719468
+    let era = z / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = if m <= 2 { y + 1 } else { y }
+    let ms = if m < 10 { "0$m" } else { "$m" }
+    let ds = if d < 10 { "0$d" } else { "$d" }
+    "$year-$ms-$ds"
+}
+
+priv fn parse_duration_days(tok: str) -> f32 {
+    let t = tok.trim()
+    if t.ends_with("d") && t.len() > 1 {
+        let v = std.num.parse_u64(slice_str(t, 0, t.len() - 1)) ?? 1
+        let clamped = if v > 36_500 { 36_500 } else if v == 0 { 1 } else { v }
+        return clamped.to_f32()
+    }
+    if t.ends_with("w") && t.len() > 1 {
+        let v = std.num.parse_u64(slice_str(t, 0, t.len() - 1)) ?? 1
+        let clamped = if v > 5_200 { 5_200 } else if v == 0 { 1 } else { v }
+        return (clamped * 7).to_f32()
+    }
+    if t.ends_with("h") && t.len() > 1 {
+        let v = std.num.parse_u64(slice_str(t, 0, t.len() - 1)) ?? 24
+        let clamped = if v > 876_000 { 876_000 } else { v }
+        return bdiag_core.math_det.max_f32(clamped.to_f32() / 24.0, 0.5)
+    }
+    3.0
+}
+
+/// 4. Gantt Chart (`gantt`) -> 1D Timeline Layout with Section Headers, Real Date Axis, Status Colors & Clean Deps
+pub fn parse_and_layout_gantt(src: str, fonts: bdiag_core.font.FontRegistry) -> bdiag_core.scene.Scene fails { bdiag_core.error.EngineError } {
+    let lines = src.lines()
+    let started = false
+    let title = ""
+    let cur_sec = ""
+    let tasks: Vec<GanttTask> = []
+    let idx_by_id = bdiag_core.str_map.StrMap.new()
+    let cursor_day: f32 = 0.0
+    let origin_epoch: Option<i64> = .None
+
+    for i in 0..lines.len() {
+        let ln = lines[i].trim()
+        if ln.is_empty() || ln.starts_with("%%") { continue }
+        if !started {
+            if ln == "gantt" { started = true; continue }
+            fail .ParseError((i + 1).to_u32(), 1, "expected 'gantt' header")
+        }
+        if ln.starts_with("title ") { title = slice_str(ln, 6, ln.len()).trim(); continue }
+        if ln.starts_with("dateFormat ") || ln.starts_with("axisFormat ") || ln.starts_with("excludes ") || ln.starts_with("todayMarker ") { continue }
+        if ln.starts_with("section ") { cur_sec = slice_str(ln, 8, ln.len()).trim(); continue }
+
+        match try ln.find(":") {
+            .Ok(cpos) => {
+                if tasks.len() >= bdiag_core.error.MAX_NODES {
+                    fail .LimitExceeded("gantt task count exceeds MAX_NODES (5000)")
+                }
+                let name = slice_str(ln, 0, cpos).trim()
+                let meta_str = slice_str(ln, cpos + 1, ln.len()).trim()
+                let parts = meta_str.split(",")
+                let start_d = cursor_day
+                let dur_d: f32 = 3.0
+                let task_id = ""
+                let is_ms = false
+                let status: GanttStatus = .Normal
+                let dep_idx: Option<u64> = .None
+                for pi in 0..parts.len() {
+                    let p = parts[pi].trim()
+                    if p == "milestone" { is_ms = true; dur_d = 0.5 }
+                    else if p == "done" { status = .Done }
+                    else if p == "active" { status = .Active }
+                    else if p == "crit" { status = .Crit }
+                    else if p.starts_with("after ") {
+                        let dep = slice_str(p, 6, p.len()).trim()
+                        match bdiag_core.str_map.StrMap.get(idx_by_id, dep) {
+                            .Some(di) => {
+                                start_d = tasks[di].start_day + tasks[di].dur_days
+                                dep_idx = .Some(di)
+                            }
+                            .None => {}
+                        }
+                    } else if p.ends_with("d") || p.ends_with("w") || p.ends_with("h") {
+                        dur_d = parse_duration_days(p)
+                    } else {
+                        match parse_iso_date_days(p) {
+                            .Some(ep) => {
+                                match origin_epoch {
+                                    .None => { origin_epoch = .Some(ep); start_d = 0.0 }
+                                    .Some(base_ep) => {
+                                        let diff = ep - base_ep
+                                        start_d = bdiag_core.math_det.clamp_f32(diff.to_f32(), -36500.0, 36500.0)
+                                    }
+                                }
+                            }
+                            .None => {
+                                if !p.contains("-") && task_id.is_empty() {
+                                    task_id = p
+                                }
+                            }
+                        }
+                    }
+                }
+                let end_d = start_d + dur_d
+                cursor_day = end_d
+                let tidx = tasks.len()
+                if !task_id.is_empty() { bdiag_core.str_map.StrMap.insert(mut idx_by_id, task_id, tidx) }
+                tasks.push(GanttTask { name, section: cur_sec.clone(), start_day: start_d, dur_days: dur_d, is_milestone: is_ms, status, dep_idx })
+            }
+            .Err(_) => {}
+        }
+    }
+    if tasks.is_empty() { fail .ParseError(1, 1, "gantt chart has no tasks") }
+
+    // Shift negative start_days to 0 if an earlier ISO date appeared after the first task
+    let min_day: f32 = 0.0
+    for ti in 0..tasks.len() {
+        if tasks[ti].start_day < min_day { min_day = tasks[ti].start_day }
+    }
+    if min_day < 0.0 {
+        for ti in 0..tasks.len() { tasks[ti].start_day -= min_day }
+        match origin_epoch {
+            .Some(ep) => origin_epoch = .Some(ep + bdiag_core.math_det.safe_to_i32(min_day).to_i64())
+            .None => {}
+        }
+    }
+
+    let max_day: f32 = 1.0
+    let max_lbl_w: f32 = 120.0
+    for ti in 0..tasks.len() {
+        let e = tasks[ti].start_day + tasks[ti].dur_days
+        if e > max_day { max_day = e }
+        let lm = bdiag_core.font.FontRegistry.measure_line(fonts, 12.0, tasks[ti].name, false)
+        if lm.width + 32.0 > max_lbl_w { max_lbl_w = lm.width + 32.0 }
+        if !tasks[ti].section.is_empty() {
+            let sm = bdiag_core.font.FontRegistry.measure_line(fonts, 12.0, tasks[ti].section, true)
+            if sm.width + 24.0 > max_lbl_w { max_lbl_w = sm.width + 24.0 }
+        }
+    }
+
+    let left_col = bdiag_core.math_det.snap_pt(max_lbl_w + 24.0)
+    let chart_w: f32 = 460.0
+    let row_h: f32 = 34.0
+    let sec_h: f32 = 24.0
+    let top_y: f32 = if title.is_empty() { 40.0 } else { 64.0 }
+
+    // Precompute Y positions including visible section header rows
+    let task_ys: Vec<f32> = Vec.with_capacity(tasks.len())
+    let sec_headers: Vec<(str, f32)> = []
+    let cur_y = top_y
+    let last_sec = ""
+    for ti in 0..tasks.len() {
+        let sname = tasks[ti].section
+        if !sname.is_empty() && sname != last_sec {
+            sec_headers.push((sname.clone(), cur_y))
+            cur_y += sec_h
+            last_sec = sname.clone()
+        }
+        task_ys.push(cur_y)
+        cur_y += row_h
+    }
+
+    let total_w = bdiag_core.math_det.snap_pt(left_col + chart_w + 48.0)
+    let total_h = bdiag_core.math_det.snap_pt(cur_y + 36.0)
+
+    let sc = bdiag_core.scene.Scene.new(total_w, total_h, .Some(bdiag_core.scene.Rgba8.rgb(255, 255, 255)))
+    let font_id = bdiag_core.scene.FontIdx { raw: 0 }
+    let text_col = bdiag_core.scene.Rgba8.rgb(15, 23, 42)
+    let muted_col = bdiag_core.scene.Rgba8.rgb(100, 116, 139)
+    let grid_col = bdiag_core.scene.Rgba8.rgb(226, 232, 240)
+    let zebra = bdiag_core.scene.Rgba8.rgb(248, 250, 252)
+    let sec_bg = bdiag_core.scene.Rgba8.rgb(241, 245, 249)
+
+    if !title.is_empty() {
+        let tm = bdiag_core.font.FontRegistry.measure_line(fonts, 15.0, title, true)
+        let tr = bdiag_core.font.FontRegistry.shape_run(fonts, font_id, 15.0, (total_w - tm.width) * 0.5, 26.0, .Start, .Bold, title, text_col)
+        let _ = bdiag_core.scene.Scene.add_node(mut sc, .GlyphRun(move tr))
+    }
+
+    // Section header bands & labels
+    for si in 0..sec_headers.len() {
+        let (sname, sy) = sec_headers[si]
+        let sb = bdiag_core.scene.rect_path(12.0, sy, total_w - 24.0, sec_h - 2.0, 3.0)
+        let _ = bdiag_core.scene.Scene.add_path(mut sc, move sb, .Some(.Solid(sec_bg)), .None, bdiag_core.scene.StrokeStyle.solid(1.0))
+        let srun = bdiag_core.font.FontRegistry.shape_run(fonts, font_id, 11.5, 18.0, sy + 15.0, .Start, .Bold, sname, text_col)
+        let _ = bdiag_core.scene.Scene.add_node(mut sc, .GlyphRun(move srun))
+    }
+
+    // Zebra row bands
+    for ti in 0..tasks.len() {
+        if (ti % 2) == 1 {
+            let ry = task_ys[ti]
+            let zp = bdiag_core.scene.rect_path(12.0, ry - 2.0, total_w - 24.0, row_h - 2.0, 0.0)
+            let _ = bdiag_core.scene.Scene.add_path(mut sc, move zp, .Some(.Solid(zebra)), .None, bdiag_core.scene.StrokeStyle.solid(1.0))
+        }
+    }
+
+    // Uniformly spaced vertical grid ticks + ISO date (or D0..DN) labels aligned to task bars
+    let tick_step_raw = bdiag_core.math_det.ceil_i32(max_day / 4.0)
+    let tick_step: i64 = if tick_step_raw < 1 { 1 } else { tick_step_raw.to_i64() }
+    loop (day_n: i64 = 0, iters: u32 = 0) {
+        if day_n.to_f32() > max_day + 0.001 || iters > 12 { break }
+        let gx = left_col + (day_n.to_f32() / max_day) * chart_w
+        let gl: Vec<bdiag_core.scene.PathCmd> = [.MoveTo(gx, top_y - 8.0), .LineTo(gx, total_h - 26.0)]
+        let _ = bdiag_core.scene.Scene.add_path(mut sc, move gl, .None, .Some(.Solid(grid_col)), bdiag_core.scene.StrokeStyle.solid(1.0))
+        let tick_lbl = match origin_epoch {
+            .Some(ep) => format_iso_date_from_days(ep + day_n)
+            .None => "D$day_n"
+        }
+        let tlm = bdiag_core.font.FontRegistry.measure_line(fonts, 10.0, tick_lbl, false)
+        let drun = bdiag_core.font.FontRegistry.shape_run(fonts, font_id, 10.0, gx - tlm.width * 0.5, total_h - 10.0, .Start, .Regular, tick_lbl, muted_col)
+        let _ = bdiag_core.scene.Scene.add_node(mut sc, .GlyphRun(move drun))
+        continue(day_n + tick_step, iters + 1)
+    }
+
+    // Orthogonal dependency connectors (`after id`) with crisp triangular arrowheads at target bars
+    for ti in 0..tasks.len() {
+        match tasks[ti].dep_idx {
+            .Some(di) => {
+                let src_t = tasks[di]
+                let dst_t = tasks[ti]
+                let sx = left_col + ((src_t.start_day + src_t.dur_days) / max_day) * chart_w
+                let sy = task_ys[di] + 12.0
+                let dx = left_col + (dst_t.start_day / max_day) * chart_w
+                let dy = task_ys[ti] + 12.0
+                let bar_top_y = task_ys[ti] + 2.0
+                if dx >= sx + 10.0 {
+                    let dp: Vec<bdiag_core.scene.PathCmd> = if ti > di + 1 {
+                        let drop_x = sx + 6.0
+                        let gap_y = task_ys[ti] - 4.0
+                        let approach_x = bdiag_core.math_det.max_f32(left_col + 2.0, dx - 8.0)
+                        [.MoveTo(sx, sy), .LineTo(drop_x, sy), .LineTo(drop_x, gap_y), .LineTo(approach_x, gap_y), .LineTo(approach_x, dy), .LineTo(dx - 4.0, dy)]
+                    } else {
+                        [.MoveTo(sx, sy), .LineTo(sx + 6.0, sy), .LineTo(sx + 6.0, dy), .LineTo(dx - 4.0, dy)]
+                    }
+                    let _ = bdiag_core.scene.Scene.add_path(mut sc, move dp, .None, .Some(.Solid(muted_col)), bdiag_core.scene.StrokeStyle.dashed(1.2, 3.0, 2.0))
+                    let ah: Vec<bdiag_core.scene.PathCmd> = [
+                        .MoveTo(dx, dy),
+                        .LineTo(dx - 6.0, dy - 3.5),
+                        .LineTo(dx - 6.0, dy + 3.5),
+                        .Close,
+                    ]
+                    let _ = bdiag_core.scene.Scene.add_path(mut sc, move ah, .Some(.Solid(muted_col)), .None, bdiag_core.scene.StrokeStyle.solid(1.0))
+                } else {
+                    let dst_bw = if dst_t.is_milestone { 18.0 } else { bdiag_core.math_det.max_f32((dst_t.dur_days / max_day) * chart_w, 10.0) }
+                    let target_x = if dst_t.is_milestone { dx + 9.0 } else { dx + bdiag_core.math_det.min_f32(6.0, dst_bw * 0.5) }
+                    let dp: Vec<bdiag_core.scene.PathCmd> = if ti == di + 1 && bdiag_core.math_det.abs_f32(target_x - (sx + 6.0)) < 1.0 {
+                        [.MoveTo(sx, sy), .LineTo(target_x, sy), .LineTo(target_x, bar_top_y - 4.0)]
+                    } else {
+                        let drop_x = sx + 6.0
+                        let gap_y = task_ys[ti] - 7.0
+                        [.MoveTo(sx, sy), .LineTo(drop_x, sy), .LineTo(drop_x, gap_y), .LineTo(target_x, gap_y), .LineTo(target_x, bar_top_y - 4.0)]
+                    }
+                    let _ = bdiag_core.scene.Scene.add_path(mut sc, move dp, .None, .Some(.Solid(muted_col)), bdiag_core.scene.StrokeStyle.dashed(1.2, 3.0, 2.0))
+                    let ah: Vec<bdiag_core.scene.PathCmd> = [
+                        .MoveTo(target_x, bar_top_y),
+                        .LineTo(target_x - 3.5, bar_top_y - 6.0),
+                        .LineTo(target_x + 3.5, bar_top_y - 6.0),
+                        .Close,
+                    ]
+                    let _ = bdiag_core.scene.Scene.add_path(mut sc, move ah, .Some(.Solid(muted_col)), .None, bdiag_core.scene.StrokeStyle.solid(1.0))
+                }
+            }
+            .None => {}
+        }
+    }
+
+    for ti in 0..tasks.len() {
+        let t = tasks[ti]
+        let ry = task_ys[ti]
+        let bx = left_col + (t.start_day / max_day) * chart_w
+        let bw = bdiag_core.math_det.max_f32((t.dur_days / max_day) * chart_w, 10.0)
+        let bh: f32 = 20.0
+
+        let (bfill, bstroke) = match t.status {
+            .Done => (bdiag_core.scene.Rgba8.rgb(16, 185, 129), bdiag_core.scene.Rgba8.rgb(4, 120, 87))
+            .Crit => (bdiag_core.scene.Rgba8.rgb(239, 68, 68), bdiag_core.scene.Rgba8.rgb(185, 28, 28))
+            .Active => (bdiag_core.scene.Rgba8.rgb(245, 158, 11), bdiag_core.scene.Rgba8.rgb(180, 83, 9))
+            .Normal => (bdiag_core.scene.Rgba8.rgb(59, 130, 246), bdiag_core.scene.Rgba8.rgb(29, 78, 216))
+        }
+
+        let run = bdiag_core.font.FontRegistry.shape_run(fonts, font_id, 12.0, 24.0, ry + 15.0, .Start, .Regular, t.name, text_col)
+        let _ = bdiag_core.scene.Scene.add_node(mut sc, .GlyphRun(move run))
+
+        let bp = if t.is_milestone {
+            bdiag_core.scene.diamond_path(bx, ry + 2.0, 18.0, 18.0)
+        } else {
+            bdiag_core.scene.rect_path(bx, ry + 2.0, bw, bh, 4.0)
+        }
+        let _ = bdiag_core.scene.Scene.add_path(mut sc, move bp, .Some(.Solid(bfill)), .Some(.Solid(bstroke)), bdiag_core.scene.StrokeStyle.solid(1.2))
+
+        sc.meta.push(bdiag_core.scene.SemanticMeta {
+            id: "task_$ti",
+            role: .Node,
+            parent_cluster: .None,
+            edge_src_meta: .None,
+            edge_dst_meta: .None,
+            world_bbox: bdiag_core.scene.Rect.new(bx, ry + 2.0, if t.is_milestone { 18.0 } else { bw }, bh),
+            edge_segs: [],
+        })
+    }
+
+    sc
+}
+
+priv struct PieSlice {
+    label: str
+    value: f32
+}
+
+priv fn fmt_decimal(v: f32) -> str {
+    if !bdiag_core.math_det.is_finite_f32(v) { return "0" }
+    let neg = v < 0.0
+    let av = bdiag_core.math_det.abs_f32(v)
+    if av >= 2_000_000_000.0 {
+        let s = ""
+        std.text.push_f32_shortest(mut s, v)
+        return s
+    }
+    let whole = bdiag_core.math_det.floor_i32(av)
+    let frac = if av >= 16_777_216.0 {
+        0
+    } else {
+        bdiag_core.math_det.safe_to_i32(bdiag_core.math_det.round_f32((av - whole.to_f32()) * 1000.0))
+    }
+    if frac >= 1000 {
+        whole += 1
+        frac -= 1000
+    }
+    if frac < 0 { frac = 0 }
+    if whole == 0 && frac == 0 { return "0" }
+    let sign = if neg { "-" } else { "" }
+    if frac == 0 { return "${sign}${whole}" }
+    let d1 = frac / 100
+    let d2 = (frac / 10) % 10
+    let d3 = frac % 10
+    if d3 != 0 {
+        "${sign}${whole}.${d1}${d2}${d3}"
+    } else if d2 != 0 {
+        "${sign}${whole}.${d1}${d2}"
+    } else {
+        "${sign}${whole}.${d1}"
+    }
+}
+
+/// Find the delimiter `:` outside double quotes (taking the last unquoted `:` so `"HTTP:80" : 60` splits cleanly)
+priv fn find_pie_colon(ln: str) -> Option<u64> {
+    let in_q = false
+    let found: Option<u64> = .None
+    for i in 0..ln.len() {
+        let b = ln.byte(i)
+        if b == 34 { in_q = !in_q }
+        else if !in_q && b == 58 { found = .Some(i) }
+    }
+    found
+}
+
+/// 5. Pie Chart (`pie`) -> Deterministic Polar Sector Layout with NaN/Inf guards & Decimal `showData`
+pub fn parse_and_layout_pie(src: str, fonts: bdiag_core.font.FontRegistry) -> bdiag_core.scene.Scene fails { bdiag_core.error.EngineError } {
+    let lines = src.lines()
+    let started = false
+    let title = ""
+    let show_data = false
+    let slices: Vec<PieSlice> = []
+    let sum: f32 = 0.0
+
+    for i in 0..lines.len() {
+        let ln = lines[i].trim()
+        if ln.is_empty() || ln.starts_with("%%") { continue }
+        if !started {
+            if ln.starts_with("pie") {
+                started = true
+                if ln.contains("showData") { show_data = true }
+                match try ln.find("title ") {
+                    .Ok(tpos) => title = slice_str(ln, tpos + 6, ln.len()).trim()
+                    .Err(_) => {}
+                }
+                continue
+            }
+            fail .ParseError((i + 1).to_u32(), 1, "expected 'pie' header")
+        }
+        if ln.starts_with("title ") { title = slice_str(ln, 6, ln.len()).trim(); continue }
+        match find_pie_colon(ln) {
+            .Some(cpos) => {
+                if slices.len() >= bdiag_core.error.MAX_NODES {
+                    fail .LimitExceeded("pie slice count exceeds MAX_NODES (5000)")
+                }
+                let lbl = strip_quotes(slice_str(ln, 0, cpos).trim())
+                let val_str = slice_str(ln, cpos + 1, ln.len()).trim()
+                let val64 = std.num.parse_f64(val_str) catch { _ => fail .ParseError((i + 1).to_u32(), (cpos + 2).to_u32(), "invalid pie numeric value") }
+                let val = val64.to_f32()
+                // Security fix: reject NaN, Infinity, huge floats, and negative values (allows 0.0 slices)
+                if !bdiag_core.math_det.is_finite_f32(val) || val < 0.0 || val > 1.0e12 {
+                    fail .ParseError((i + 1).to_u32(), (cpos + 2).to_u32(), "pie slice value must be a finite non-negative number")
+                }
+                sum += val
+                slices.push(PieSlice { label: lbl, value: val })
+            }
+            .None => fail .ParseError((i + 1).to_u32(), 1, "expected '\"label\" : value'")
+        }
+    }
+    if slices.is_empty() { fail .ParseError(1, 1, "pie chart has no slices") }
+    if !bdiag_core.math_det.is_finite_f32(sum) || sum <= 0.0 {
+        fail .ParseError(1, 1, "pie chart total must be positive")
+    }
+
+    let r: f32 = 96.0
+    let cx: f32 = 136.0
+    let cy: f32 = if title.is_empty() { 130.0 } else { 150.0 }
+    let legend_x: f32 = cx + r + 36.0
+    let max_leg_w: f32 = 140.0
+    for si in 0..slices.len() {
+        let sl = slices[si]
+        let pct = bdiag_core.math_det.safe_to_i32(bdiag_core.math_det.round_f32((sl.value / sum) * 100.0))
+        let leg_txt = if show_data { "${sl.label} [${fmt_decimal(sl.value)}] (${pct}%)" } else { "${sl.label} (${pct}%)" }
+        let lm = bdiag_core.font.FontRegistry.measure_line(fonts, 12.5, leg_txt, false)
+        if lm.width + 32.0 > max_leg_w { max_leg_w = lm.width + 32.0 }
+    }
+    let total_w = bdiag_core.math_det.snap_pt(legend_x + max_leg_w + 24.0)
+    let leg_h = (cy - r + 14.0) + slices.len().to_f32() * 26.0 + 24.0
+    let total_h = bdiag_core.math_det.snap_pt(bdiag_core.math_det.max_f32(cy + r + 32.0, leg_h))
+
+    let sc = bdiag_core.scene.Scene.new(total_w, total_h, .Some(bdiag_core.scene.Rgba8.rgb(255, 255, 255)))
+    let font_id = bdiag_core.scene.FontIdx { raw: 0 }
+    let text_col = bdiag_core.scene.Rgba8.rgb(15, 23, 42)
+    let palette: [bdiag_core.scene.Rgba8; 6] = [
+        bdiag_core.scene.Rgba8.rgb(59, 130, 246),
+        bdiag_core.scene.Rgba8.rgb(16, 185, 129),
+        bdiag_core.scene.Rgba8.rgb(245, 158, 11),
+        bdiag_core.scene.Rgba8.rgb(239, 68, 68),
+        bdiag_core.scene.Rgba8.rgb(139, 92, 246),
+        bdiag_core.scene.Rgba8.rgb(20, 184, 166),
+    ]
+
+    if !title.is_empty() {
+        let tm = bdiag_core.font.FontRegistry.measure_line(fonts, 15.0, title, true)
+        let tr = bdiag_core.font.FontRegistry.shape_run(fonts, font_id, 15.0, (total_w - tm.width) * 0.5, 26.0, .Start, .Bold, title, text_col)
+        let _ = bdiag_core.scene.Scene.add_node(mut sc, .GlyphRun(move tr))
+    }
+
+    sc.meta.push(bdiag_core.scene.SemanticMeta {
+        id: "pie_chart",
+        role: .Node,
+        parent_cluster: .None,
+        edge_src_meta: .None,
+        edge_dst_meta: .None,
+        world_bbox: bdiag_core.scene.Rect.new(cx - r, cy - r, r * 2.0, r * 2.0),
+        edge_segs: [],
+    })
+
+    let angle = -bdiag_core.math_det.HALF_PI
+    for si in 0..slices.len() {
+        let sl = slices[si]
+        let sweep = (sl.value / sum) * bdiag_core.math_det.TWO_PI
+        let col = palette[si % 6]
+
+        if sweep > 1e-4 {
+            let steps: u64 = 24
+            let cmds: Vec<bdiag_core.scene.PathCmd> = [.MoveTo(cx, cy)]
+            for k in 0..=steps {
+                let a = angle + sweep * (k.to_f32() / steps.to_f32())
+                let px = bdiag_core.math_det.snap_pt(cx + r * bdiag_core.math_det.cos_f32(a))
+                let py = bdiag_core.math_det.snap_pt(cy + r * bdiag_core.math_det.sin_f32(a))
+                cmds.push(.LineTo(px, py))
+            }
+            cmds.push(.Close)
+            let _ = bdiag_core.scene.Scene.add_path(mut sc, move cmds, .Some(.Solid(col)), .Some(.Solid(bdiag_core.scene.Rgba8.rgb(255, 255, 255))), bdiag_core.scene.StrokeStyle.solid(1.5))
+        }
+
+        let ly = (cy - r + 14.0) + si.to_f32() * 26.0
+        let sw = bdiag_core.scene.rect_path(legend_x, ly, 14.0, 14.0, 3.0)
+        let _ = bdiag_core.scene.Scene.add_path(mut sc, move sw, .Some(.Solid(col)), .None, bdiag_core.scene.StrokeStyle.solid(1.0))
+        let pct = bdiag_core.math_det.safe_to_i32(bdiag_core.math_det.round_f32((sl.value / sum) * 100.0))
+        let leg_txt = if show_data { "${sl.label} [${fmt_decimal(sl.value)}] (${pct}%)" } else { "${sl.label} (${pct}%)" }
+        let lm = bdiag_core.font.FontRegistry.measure_line(fonts, 12.5, leg_txt, false)
+        let run = bdiag_core.font.FontRegistry.shape_run(fonts, font_id, 12.5, legend_x + 22.0, ly + 11.5, .Start, .Regular, leg_txt, text_col)
+        let _ = bdiag_core.scene.Scene.add_node(mut sc, .GlyphRun(move run))
+
+        sc.meta.push(bdiag_core.scene.SemanticMeta {
+            id: "pie_leg_$si",
+            role: .Label,
+            parent_cluster: .None,
+            edge_src_meta: .None,
+            edge_dst_meta: .None,
+            world_bbox: bdiag_core.scene.Rect.new(legend_x, ly, 22.0 + lm.width, 18.0),
+            edge_segs: [],
+        })
+
+        angle += sweep
+    }
+
+    sc
+}
+
+/// Measure actual font outline top ascent & top-hook join X of `√` (`U+221A`) at `size`
+/// so radical vinculums join flush with STIX Two Math (0.922 em) instead of CM defaults (0.85 em).
+priv fn measure_radical_top(fonts: bdiag_core.font.FontRegistry, size: f32) -> Option<(f32, f32)> {
+    match bdiag_core.font.FontRegistry.find_outline_face(fonts, 0x221A) {
+        .Some((fi, gid)) => {
+            let cmds: Vec<bdiag_core.scene.PathCmd> = []
+            if !bdiag_core.font.SfntFace.emit_outline(fonts.faces[fi], gid, 0.0, 0.0, size, mut cmds) {
+                return .None
+            }
+            let min_y: f32 = 1e9
+            for ci in 0..cmds.len() {
+                match cmds[ci] {
+                    .MoveTo(_, py) => { if py < min_y { min_y = py } }
+                    .LineTo(_, py) => { if py < min_y { min_y = py } }
+                    .QuadTo(_, _, _, py) => { if py < min_y { min_y = py } }
+                    .CubicTo(_, _, _, _, _, py) => { if py < min_y { min_y = py } }
+                    .Close => {}
+                }
+            }
+            if min_y >= 1e8 { return .None }
+            let top_min_x: f32 = 1e9
+            let tol = size * 0.01
+            for ci in 0..cmds.len() {
+                match cmds[ci] {
+                    .MoveTo(px, py) if py <= min_y + tol => { if px < top_min_x { top_min_x = px } }
+                    .LineTo(px, py) if py <= min_y + tol => { if px < top_min_x { top_min_x = px } }
+                    .QuadTo(_, _, px, py) if py <= min_y + tol => { if px < top_min_x { top_min_x = px } }
+                    .CubicTo(_, _, _, _, px, py) if py <= min_y + tol => { if px < top_min_x { top_min_x = px } }
+                    _ => {}
+                }
+            }
+            let join_x = if top_min_x < 1e8 { top_min_x } else { size * 0.67 }
+            .Some((-min_y, join_x))
+        }
+        .None => .None
+    }
+}
+
+/// 6. LaTeX Math (`pkg/math/tex`) -> Vector Scene IR Bridge
+pub fn parse_and_layout_tex(src: str, fonts: bdiag_core.font.FontRegistry) -> bdiag_core.scene.Scene fails { bdiag_core.error.EngineError } {
+    let trimmed = src.trim()
+    if trimmed.is_empty() { fail .ParseError(1, 1, "empty TeX math input") }
+    let mbox = try {
+        math.tex.typeset(trimmed, math.tex.LayoutOptions.display(20.0))?
+    } catch { _ => fail .ParseError(1, 1, "invalid LaTeX math syntax") }
+
+    let pad: f32 = 24.0
+    let w = bdiag_core.math_det.snap_pt(bdiag_core.math_det.max_f32(mbox.width + pad * 2.0, 64.0))
+    let h = bdiag_core.math_det.snap_pt(bdiag_core.math_det.max_f32(mbox.height + mbox.depth + pad * 2.0, 48.0))
+    let base_y = pad + mbox.height
+
+    let sc = bdiag_core.scene.Scene.new(w, h, .Some(bdiag_core.scene.Rgba8.rgb(255, 255, 255)))
+    let font_id = bdiag_core.scene.FontIdx { raw: 0 }
+    let ink = bdiag_core.scene.Rgba8.rgb(15, 23, 42)
+    // Track emitted radical (`U+221A`) glyphs so each radical's vinculum `.Rule` aligns flush with its top hook
+    let pending_rads: Vec<(f32, f32, f32, bool)> = []
+
+    for i in 0..mbox.items.len() {
+        match mbox.items[i] {
+            .Glyph { x, y, size, codepoint, glyph_id: _ } => {
+                let s = bdiag_core.font.codepoint_to_str(codepoint)
+                let gx = pad + x
+                let gy = base_y - y
+                if codepoint == 0x221A {
+                    pending_rads.push((gx, gy, size, false))
+                }
+                let run = bdiag_core.font.FontRegistry.shape_run(fonts, font_id, size, gx, gy, .Start, .Italic, s, ink)
+                let _ = bdiag_core.scene.Scene.add_node(mut sc, .GlyphRun(move run))
+            }
+            .Text { x, y, size, byte_off, byte_len } => {
+                let s = math.tex.MathBox.text_at(mbox, byte_off, byte_len) ?? ""
+                let tx = pad + x
+                let ty = base_y - y
+                let run = bdiag_core.font.FontRegistry.shape_run(fonts, font_id, size, tx, ty, .Start, .Regular, s, ink)
+                let _ = bdiag_core.scene.Scene.add_node(mut sc, .GlyphRun(move run))
+            }
+            .Rule { x, y, width, height } => {
+                let rx = pad + x
+                let ry = base_y - y - height
+                let rw = width
+                // Match against the most recent unmatched `√` radical whose top hook sits adjacent to this rule
+                let nr = pending_rads.len()
+                for rev_ri in 0..nr {
+                    let ri = nr - 1 - rev_ri
+                    let (rad_gx, rad_gy, rad_sz, used) = pending_rads[ri]
+                    if used { continue }
+                    if rx >= rad_gx + rad_sz * 0.40 && rx <= rad_gx + rad_sz * 1.05 {
+                        match measure_radical_top(fonts, rad_sz) {
+                            .Some((rad_ascent, join_x)) => {
+                                let target_ry = rad_gy - rad_ascent
+                                if bdiag_core.math_det.abs_f32(ry - target_ry) <= rad_sz * 0.25 {
+                                    let rx_end = rx + rw
+                                    let new_rx = bdiag_core.math_det.min_f32(bdiag_core.math_det.max_f32(rx, rad_gx + join_x), rx_end - 1.0)
+                                    rx = new_rx
+                                    rw = bdiag_core.math_det.max_f32(rx_end - new_rx, 1.0)
+                                    ry = target_ry
+                                    pending_rads[ri] = (rad_gx, rad_gy, rad_sz, true)
+                                    break
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+                let rp = bdiag_core.scene.rect_path(rx, ry, rw, height, 0.0)
+                let _ = bdiag_core.scene.Scene.add_path(mut sc, move rp, .Some(.Solid(ink)), .None, bdiag_core.scene.StrokeStyle.solid(1.0))
+            }
+            .Line { x0, y0, x1, y1, thickness } => {
+                let lp: Vec<bdiag_core.scene.PathCmd> = [
+                    .MoveTo(pad + x0, base_y - y0),
+                    .LineTo(pad + x1, base_y - y1),
+                ]
+                let _ = bdiag_core.scene.Scene.add_path(mut sc, move lp, .None, .Some(.Solid(ink)), bdiag_core.scene.StrokeStyle.solid(thickness))
+            }
+        }
+    }
+
+    sc.meta.push(bdiag_core.scene.SemanticMeta {
+        id: "math_box",
+        role: .Node,
+        parent_cluster: .None,
+        edge_src_meta: .None,
+        edge_dst_meta: .None,
+        world_bbox: bdiag_core.scene.Rect.new(pad, pad, mbox.width, mbox.height + mbox.depth),
+        edge_segs: [],
+    })
+    sc
+}

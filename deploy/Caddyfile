@@ -1,0 +1,21 @@
+# Production TLS termination for bdiag-server (Kroki-compatible API)
+# Blood's pkg/tls is unaudited and intentionally unused by bdiag-server.
+# Run: bdiag-server --port 8000 (binds 127.0.0.1 only)
+
+diagrams.example.com {
+    encode zstd gzip
+    header Strict-Transport-Security "max-age=63072000; includeSubDomains"
+    header ?X-Content-Type-Options "nosniff"
+    request_body {
+        max_size 2MB
+    }
+    reverse_proxy 127.0.0.1:8000 {
+        header_up X-Real-IP {remote_host}
+        transport http {
+            dial_timeout 5s
+            response_header_timeout 10s
+            read_timeout 10s
+            write_timeout 10s
+        }
+    }
+}

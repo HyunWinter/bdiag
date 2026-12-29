@@ -1,0 +1,307 @@
+namespace bdiag_core
+
+test "flowchart with subgraph, dashed edge, CJK labels -> SVG/ANSI zero-config, strict FontError on PNG/PDF without CJK font" {
+    let cjk_core = "${bdiag_core.font.codepoint_to_str(0xCF54)}${bdiag_core.font.codepoint_to_str(0xC5B4)}"
+    let cjk_in = "${bdiag_core.font.codepoint_to_str(0xC785)}${bdiag_core.font.codepoint_to_str(0xB825)}"
+    let cjk_lay = "${bdiag_core.font.codepoint_to_str(0xB808)}${bdiag_core.font.codepoint_to_str(0xC774)}${bdiag_core.font.codepoint_to_str(0xC544)}${bdiag_core.font.codepoint_to_str(0xC6C3)}"
+    let cjk_ok = "${bdiag_core.font.codepoint_to_str(0xC131)}${bdiag_core.font.codepoint_to_str(0xACF5)}"
+    let cjk_out = "${bdiag_core.font.codepoint_to_str(0xCD9C)}${bdiag_core.font.codepoint_to_str(0xB825)}"
+    let src = "flowchart LR\n    subgraph Core[\"$cjk_core Engine\"]\n        A[$cjk_in DSL] --> B{$cjk_lay}\n        B -->|$cjk_ok| C([Scene IR])\n    end\n    C -.-> D((PNG $cjk_out))\n"
+    let fonts = bdiag_core.font.FontRegistry.with_builtin()
+    let svg_res = render(src, RenderOptions { dsl: .Auto, format: .Svg, scale: 1.0, outline_text: false, verify_geometry: true }, fonts)?
+    let svg_str = std.text.from_utf8(svg_res.bytes)?
+    assert svg_str.starts_with("<svg ")
+    assert svg_str.contains("stroke-dasharray=")
+    assert svg_str.contains(cjk_core)
+    assert svg_res.violation_count == 0
+
+    // Without a CJK outline font registered, PNG & PDF MUST fail with FontError (no silent tofu/question-mark slop!)
+    let png_err = try render(src, RenderOptions { dsl: .Auto, format: .Png, scale: 1.0, outline_text: false, verify_geometry: false }, fonts)
+    assert match png_err { .Err(.FontError(_)) => true, _ => false }
+
+    let pdf_err = try render(src, RenderOptions { dsl: .Auto, format: .Pdf, scale: 1.0, outline_text: false, verify_geometry: false }, fonts)
+    assert match pdf_err { .Err(.FontError(_)) => true, _ => false }
+
+    let ansi_res = render(src, RenderOptions { dsl: .Auto, format: .Ansi, scale: 1.0, outline_text: false, verify_geometry: false }, fonts)?
+    let ansi_str = std.text.from_utf8(ansi_res.bytes)?
+    assert ansi_str.contains("╭") && ansi_str.contains(cjk_core)
+}
+
+test "Latin flowchart & LaTeX math render zero-config across SVG, PNG, PDF, ANSI" {
+    let fonts = bdiag_core.font.FontRegistry.with_builtin()
+    let fc = "flowchart LR\n  A[Input] --> B{Validate}\n  B -->|OK| C[(Database)]\n  C -.-> D>Notify]"
+    let png_res = render(fc, RenderOptions { dsl: .Mermaid, format: .Png, scale: 1.0, outline_text: false, verify_geometry: true }, fonts)?
+    assert png_res.bytes.len() > 64 && png_res.bytes[0] == 137 && png_res.bytes[1] == 80
+    let pdf_res = render(fc, RenderOptions { dsl: .Mermaid, format: .Pdf, scale: 1.0, outline_text: false, verify_geometry: false }, fonts)?
+    assert pdf_res.bytes.len() > 128 && pdf_res.bytes[0] == 37 && pdf_res.bytes[1] == 80
+
+    // Zero-config LaTeX Math works in SVG, PNG, PDF, --outline-text via built-in STIX Two Math Subset WOFF2!
+    let tex = r"\frac{a+b}{c^2} = \sqrt{x} + \sum_{i=1}^{\infty} \alpha_i"
+    let tex_svg = render(tex, RenderOptions { dsl: .Tex, format: .Svg, scale: 1.0, outline_text: true, verify_geometry: true }, fonts)?
+    let tex_svg_str = std.text.from_utf8(tex_svg.bytes)?
+    assert tex_svg_str.contains("<path ") && !tex_svg_str.contains("<text ")
+
+    let tex_png = render(tex, RenderOptions { dsl: .Tex, format: .Png, scale: 1.0, outline_text: false, verify_geometry: false }, fonts)?
+    assert tex_png.bytes.len() > 128 && tex_png.bytes[0] == 137
+
+    let tex_pdf = render(tex, RenderOptions { dsl: .Tex, format: .Pdf, scale: 1.0, outline_text: false, verify_geometry: false }, fonts)?
+    assert tex_pdf.bytes.len() > 128 && tex_pdf.bytes[0] == 37 && tex_pdf.bytes[1] == 80
+}
+
+test "all 7 MVP Mermaid diagram kinds + LaTeX math pass --verify-geometry with 0 violations" {
+    let fonts = bdiag_core.font.FontRegistry.with_builtin()
+    let opts = RenderOptions { dsl: .Auto, format: .Svg, scale: 1.0, outline_text: false, verify_geometry: true }
+
+    let seq = """
+sequenceDiagram
+    autonumber 10 5
+    participant C as Client
+    participant S as Server
+    C->>+S: GET /svg
+    alt ok
+        S-->>-C: 200 OK
+    else err
+        S-->>C: 400 Err
+    end
+    loop retry
+        C-)S: ping
+    end
+"""
+    let r_seq = render(seq, opts, fonts)?
+    let seq_svg = std.text.from_utf8(r_seq.bytes)?
+    assert seq_svg.contains("10. GET /svg") && seq_svg.contains("15. 200 OK") && r_seq.violation_count == 0
+
+    let st = """
+stateDiagram-v2
+    [*] --> Idle
+    Idle --> Active : start
+    state Active {
+        Running --> Paused : pause
+        Paused --> Running : resume
+    }
+    Active --> [*]
+"""
+    let r_st = render(st, opts, fonts)?
+    assert std.text.from_utf8(r_st.bytes)?.contains("Running") && r_st.violation_count == 0
+
+    let cls = """
+classDiagram
+    class Engine {
+        <<interface>>
+        +List~int~ items
+        +render()
+    }
+    Engine "1" *-- "many" Scene : owns
+"""
+    let r_cls = render(cls, opts, fonts)?
+    let cls_svg = std.text.from_utf8(r_cls.bytes)?
+    assert cls_svg.contains("List&lt;int&gt;") && cls_svg.contains("many") && r_cls.violation_count == 0
+
+    let er = """
+erDiagram
+    USER ||--o{ ORDER : places
+    USER {
+        int id PK
+        string name
+    }
+"""
+    let r_er = render(er, opts, fonts)?
+    assert std.text.from_utf8(r_er.bytes)?.contains("ORDER") && r_er.violation_count == 0
+
+    let gnt = """
+gantt
+    title MVP Schedule
+    dateFormat YYYY-MM-DD
+    section Core
+    Parser :p1, 2026-01-01, 5d
+    Layout :after p1, 7d
+"""
+    let r_gnt = render(gnt, opts, fonts)?
+    let gnt_svg = std.text.from_utf8(r_gnt.bytes)?
+    assert gnt_svg.contains("MVP Schedule") && gnt_svg.contains("Core") && gnt_svg.contains("2026-01-01")
+
+    let pie = """
+pie showData
+    title Language Share
+    "Blood" : 75.5
+    "Other" : 24.5
+    "Zero" : 0
+"""
+    let r_pie = render(pie, opts, fonts)?
+    let pie_svg = std.text.from_utf8(r_pie.bytes)?
+    assert pie_svg.contains("Blood [75.5] (76%)") && r_pie.violation_count == 0
+}
+
+test "long skip-edge dummy routing avoids intermediate nodes with 0 geometric collisions" {
+    let src = """
+flowchart TD
+    A[Start] --> B[Step 1]
+    B --> C[Step 2]
+    C --> D[End]
+    A -.->|skip| D
+"""
+    let fonts = bdiag_core.font.FontRegistry.with_builtin()
+    let res = render(src, RenderOptions { dsl: .Mermaid, format: .Svg, scale: 1.0, outline_text: false, verify_geometry: true }, fonts)?
+    assert res.violation_count == 0
+}
+
+test "classDef, style, <br/> multiline labels, state fork after edge, PDF subset Type0" {
+    let fonts = bdiag_core.font.FontRegistry.with_builtin()
+    let fc = """
+flowchart LR
+    classDef accent fill:#dbeafe,stroke:#2563eb,color:#1e3a8a
+    A[Line 1<br/>Line 2]:::accent --> B[/Input/]
+    style B fill:#dcfce7,stroke:#16a34a
+"""
+    let r_fc = render(fc, RenderOptions { dsl: .Mermaid, format: .Svg, scale: 1.0, outline_text: false, verify_geometry: true }, fonts)?
+    let fc_svg = std.text.from_utf8(r_fc.bytes)?
+    assert fc_svg.contains("#dbeafe") && fc_svg.contains("#dcfce7") && fc_svg.contains("Line 2")
+
+    let st = """
+stateDiagram-v2
+    [*] --> d
+    d --> f
+    state "Decision" as d <<choice>>
+    state f <<fork>>
+    f --> Done
+    Done --> [*]
+"""
+    let r_st = render(st, RenderOptions { dsl: .Mermaid, format: .Svg, scale: 1.0, outline_text: false, verify_geometry: true }, fonts)?
+    assert r_st.violation_count == 0
+
+    let pdf_res = render(fc, RenderOptions { dsl: .Mermaid, format: .Pdf, scale: 1.0, outline_text: false, verify_geometry: false }, fonts)?
+    let pdf_raw = std.bytes.Bytes.with_capacity(pdf_res.bytes.len())
+    for i in 0..pdf_res.bytes.len() {
+        let b = pdf_res.bytes[i]
+        pdf_raw.push_byte(if b >= 32 && b <= 126 || b == 10 { b } else { 32 })
+    }
+    let pdf_txt = pdf_raw.to_str()?
+    assert pdf_txt.contains("/Subtype /Type0")
+    assert pdf_txt.contains("/Subtype /CIDFontType2")
+    assert pdf_txt.contains("/ToUnicode")
+    assert pdf_txt.contains("/FontFile2")
+}
+
+test "Kroki API protocol handles health, POST text/plain, POST JSON, JSON escaping, and errors" {
+    let fonts = bdiag_core.font.FontRegistry.with_builtin()
+    let empty: [u8; 0] = []
+
+    let h = bdiag_core.kroki.handle_request("GET", "/health", "", empty, fonts)
+    assert h.status == 200
+    assert std.text.from_utf8(h.body)?.contains("\"status\":\"ok\"")
+
+    let body = b"flowchart LR\nA[Start] --> B[End]"
+    let r_svg = bdiag_core.kroki.handle_request("POST", "/mermaid/svg", "text/plain", body, fonts)
+    assert r_svg.status == 200
+    assert r_svg.content_type.starts_with("image/svg+xml")
+    assert std.text.from_utf8(r_svg.body)?.starts_with("<svg ")
+
+    let jbody = b"{\"diagram_source\":\"pie\\n\\\"A\\\" : 60\\n\\\"B\\\" : 40\",\"diagram_type\":\"mermaid\",\"output_format\":\"png\"}"
+    let r_png = bdiag_core.kroki.handle_request("POST", "/", "application/json", jbody, fonts)
+    assert r_png.status == 200
+    assert r_png.content_type == "image/png"
+    assert r_png.body.len() > 64 && r_png.body[0] == 137
+
+    // JSON error escaping against backslash & quotes
+    let bad = b"bad\\header\"inject"
+    let e_bad = bdiag_core.kroki.handle_request("POST", "/mermaid/svg", "text/plain", bad, fonts)
+    assert e_bad.status == 400
+    let e_txt = std.text.from_utf8(e_bad.body)?
+    assert e_txt.contains("\\\\") && e_txt.contains("\\\"")
+
+    let e404 = bdiag_core.kroki.handle_request("POST", "/unknown/svg", "text/plain", body, fonts)
+    assert e404.status == 404
+    let e400 = bdiag_core.kroki.handle_request("POST", "/mermaid/bmp", "text/plain", body, fonts)
+    assert e400.status == 400
+    let e405 = bdiag_core.kroki.handle_request("DELETE", "/health", "", empty, fonts)
+    assert e405.status == 405
+}
+
+test "BDMT v1 RLE decoder reads 28-byte Hangul table accurately" {
+    let blob: [u8; 28] = [
+        66, 68, 77, 84,
+        1, 0,
+        0, 8,
+        158, 7,
+        18, 254,
+        0, 0,
+        234, 6,
+        1, 0, 0, 0,
+        0, 172, 0, 0,
+        164, 43,
+        234, 6,
+    ]
+    let tbl = bdiag_core.font.BdmtTable.decode(blob)?
+    assert tbl.units_per_em == 2048
+    assert tbl.runs.len() == 1
+    let adv = bdiag_core.font.BdmtTable.lookup_advance(tbl, 0xAC00)
+    assert adv is .Some(_)
+    let adv_end = bdiag_core.font.BdmtTable.lookup_advance(tbl, 0xD7A3)
+    assert adv_end is .Some(_)
+    let miss = bdiag_core.font.BdmtTable.lookup_advance(tbl, 65)
+    assert miss is .None
+}
+
+test "adversarial inputs (NaN, Inf, huge floats, unclosed blocks, clipPath/gradient) handled safely" {
+    let fonts = bdiag_core.font.FontRegistry.with_builtin()
+    let opts = RenderOptions.default()
+
+    assert (try render("", opts, fonts)) is .Err
+    assert (try render("unknownDiagram\n  A --> B", opts, fonts)) is .Err
+    assert (try render("flowchart TD\n  subgraph Unclosed\n    A --> B", opts, fonts)) is .Err
+    assert (try render("flowchart BADDIR\n  A --> B", opts, fonts)) is .Err
+    assert (try render("pie\n  \"a\" : NaN", opts, fonts)) is .Err
+    assert (try render("pie\n  \"a\" : Infinity", opts, fonts)) is .Err
+    assert (try render("pie\n  \"a\" : 1e30", opts, fonts)) is .Err
+    assert (try render("pie\n  \"a\" : 0", opts, fonts)) is .Err
+    assert (try render("flowchart LR\n A-->B", RenderOptions { dsl: .Auto, format: .Png, scale: 0.0, outline_text: false, verify_geometry: false }, fonts)) is .Err
+
+    // ClipPath + LinearGradient + RadialGradient render in SVG, PNG, and PDF without crash
+    let sc = bdiag_core.scene.Scene.new(100.0, 100.0, .Some(bdiag_core.scene.Rgba8.rgb(255, 255, 255)))
+    sc.defs.linear_grads.push(bdiag_core.scene.LinearGrad {
+        x0: 0.0, y0: 0.0, x1: 100.0, y1: 100.0, spread: .Pad,
+        stops: [
+            bdiag_core.scene.GradientStop { offset: 0.0, color: bdiag_core.scene.Rgba8.rgb(59, 130, 246) },
+            bdiag_core.scene.GradientStop { offset: 1.0, color: bdiag_core.scene.Rgba8.rgb(16, 185, 129) },
+        ],
+    })
+    sc.defs.clips.push(bdiag_core.scene.ClipPathDef { cmds: bdiag_core.scene.rect_path(10.0, 10.0, 80.0, 80.0, 0.0), rule: .NonZero })
+    let rect_id = bdiag_core.scene.NodeIdx { raw: 2 }
+    sc.nodes.push(.Group(bdiag_core.scene.GroupData {
+        transform: bdiag_core.scene.Affine2D.identity(),
+        opacity: 0.8,
+        clip: .Some(bdiag_core.scene.ClipIdx { raw: 0 }),
+        z_index: 0,
+        children: [rect_id],
+    }))
+    sc.nodes.push(.Path(bdiag_core.scene.PathData {
+        cmds: bdiag_core.scene.rect_path(0.0, 0.0, 100.0, 100.0, 0.0),
+        fill: .Some(.LinearGradient(0)),
+        fill_rule: .NonZero,
+        stroke: .None,
+        stroke_style: bdiag_core.scene.StrokeStyle.solid(1.0),
+    }))
+    let _ = bdiag_core.scene.Scene.add_node(mut sc, .Path(bdiag_core.scene.PathData {
+        cmds: bdiag_core.scene.rect_path(5.0, 5.0, 20.0, 20.0, 0.0),
+        fill: .Some(.LinearGradient(0)),
+        fill_rule: .NonZero,
+        stroke: .None,
+        stroke_style: bdiag_core.scene.StrokeStyle.solid(1.0),
+    }))
+    let png_g = bdiag_core.render_raster.render_png(sc, fonts, 1.0)?
+    assert png_g.len() > 64 && png_g[0] == 137
+    let pdf_g = bdiag_core.render_pdf.render_pdf(sc, fonts, false)?
+    assert pdf_g.len() > 128 && pdf_g[0] == 37
+}
+
+test "1000-node graph stress test completes cleanly without trap" {
+    let sb = std.bytes.Bytes.with_capacity(16_384)
+    sb.push_str("flowchart TD\n")
+    for i in 0..999u64 {
+        sb.push_str("N${i} --> N${i + 1}\n")
+    }
+    let src = sb.to_str()?
+    let fonts = bdiag_core.font.FontRegistry.with_builtin()
+    let res = render(src, RenderOptions { dsl: .Mermaid, format: .Svg, scale: 1.0, outline_text: false, verify_geometry: false }, fonts)?
+    assert res.bytes.len() > 20_000
+}

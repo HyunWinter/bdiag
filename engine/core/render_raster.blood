@@ -1,0 +1,766 @@
+﻿namespace bdiag_core.render_raster
+
+// Direct Scene IR -> Pure-Blood Analytical Anti-Aliased 2D Scanline Rasterizer -> PNG (`caps: []`).
+// Natively rasterizes:
+//   - `<linearGradient>`, `<radialGradient>` (Pad/Reflect/Repeat, group-transform aware)
+//   - `<clipPath>` (hierarchical pixel coverage mask intersection)
+//   - `stroke-dasharray` + `stroke-dashoffset` + `LineCap` (Butt/Round/Square) + `LineJoin` (Miter/Round/Bevel)
+//   - Adaptive Bezier flattening, z-index ordering, TextAnchor alignment
+//   - TrueType `glyf` + CFF1 `CFF ` glyph outlines (strict `FontError` on missing non-whitespace glyphs — zero silent tofu!)
+
+@derive(Copy)
+priv struct Pt {
+    x: f32
+    y: f32
+}
+
+@derive(Copy)
+priv struct Edge {
+    x0: f32
+    y0: f32
+    x1: f32
+    y1: f32
+    dir: i32
+}
+
+priv struct Surface {
+    w: u32
+    h: u32
+    px: Vec<u8> // straight RGBA8
+}
+
+priv fn Surface.new(w: u32, h: u32, bg: Option<bdiag_core.scene.Rgba8>) -> Surface {
+    let total = w.to_u64() * h.to_u64() * 4
+    let px: Vec<u8> = Vec.filled(total, 0)
+    match bg {
+        .Some(c) => {
+            let np = w.to_u64() * h.to_u64()
+            for i in 0..np {
+                let o = i * 4
+                px[o] = c.r
+                px[o + 1] = c.g
+                px[o + 2] = c.b
+                px[o + 3] = c.a
+            }
+        }
+        .None => {}
+    }
+    Surface { w, h, px }
+}
+
+priv fn format_codepoint_hex(cp: u32) -> str {
+    let hex: [u8; 16] = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 65, 66, 67, 68, 69, 70]
+    let b = std.bytes.Bytes.with_capacity(8)
+    b.push_str("U+")
+    if cp > 0xFFFF {
+        b.push_byte(hex[((cp >> 20) & 15).to_u64()])
+        b.push_byte(hex[((cp >> 16) & 15).to_u64()])
+    }
+    b.push_byte(hex[((cp >> 12) & 15).to_u64()])
+    b.push_byte(hex[((cp >> 8) & 15).to_u64()])
+    b.push_byte(hex[((cp >> 4) & 15).to_u64()])
+    b.push_byte(hex[(cp & 15).to_u64()])
+    b.to_str() ?? "U+FFFD"
+}
+
+priv fn blend_pixel(mut s: Surface, x: u32, y: u32, col: bdiag_core.scene.Rgba8, cov: f32) {
+    if x >= s.w || y >= s.h || cov <= 0.002 { return }
+    let sa = (col.a.to_f32() / 255.0) * bdiag_core.math_det.clamp_f32(cov, 0.0, 1.0)
+    if sa <= 0.002 { return }
+    let o = (y.to_u64() * s.w.to_u64() + x.to_u64()) * 4
+    if sa >= 0.998 {
+        s.px[o] = col.r
+        s.px[o + 1] = col.g
+        s.px[o + 2] = col.b
+        s.px[o + 3] = 255
+        return
+    }
+    let da = s.px[o + 3].to_f32() / 255.0
+    let inv_sa = 1.0 - sa
+    let out_a = sa + da * inv_sa
+    if out_a <= 1e-5 { return }
+    let r = (col.r.to_f32() * sa + s.px[o].to_f32() * da * inv_sa) / out_a
+    let g = (col.g.to_f32() * sa + s.px[o + 1].to_f32() * da * inv_sa) / out_a
+    let b = (col.b.to_f32() * sa + s.px[o + 2].to_f32() * da * inv_sa) / out_a
+    s.px[o] = bdiag_core.math_det.clamp_f32(r + 0.5, 0.0, 255.0).to_u8()
+    s.px[o + 1] = bdiag_core.math_det.clamp_f32(g + 0.5, 0.0, 255.0).to_u8()
+    s.px[o + 2] = bdiag_core.math_det.clamp_f32(b + 0.5, 0.0, 255.0).to_u8()
+    s.px[o + 3] = bdiag_core.math_det.clamp_f32(out_a * 255.0 + 0.5, 0.0, 255.0).to_u8()
+}
+
+priv fn apply_spread(t_in: f32, spread: bdiag_core.scene.SpreadMethod) -> f32 {
+    if !bdiag_core.math_det.is_finite_f32(t_in) { return 0.0 }
+    match spread {
+        .Pad => bdiag_core.math_det.clamp_f32(t_in, 0.0, 1.0)
+        .Repeat => {
+            let f = t_in - bdiag_core.math_det.floor_i32(t_in).to_f32()
+            bdiag_core.math_det.clamp_f32(f, 0.0, 1.0)
+        }
+        .Reflect => {
+            let period = t_in - bdiag_core.math_det.floor_i32(t_in * 0.5).to_f32() * 2.0
+            let r = if period > 1.0 { 2.0 - period } else { period }
+            bdiag_core.math_det.clamp_f32(r, 0.0, 1.0)
+        }
+    }
+}
+
+priv fn sample_stops(stops: [bdiag_core.scene.GradientStop], t_in: f32, spread: bdiag_core.scene.SpreadMethod) -> bdiag_core.scene.Rgba8 {
+    if stops.is_empty() { return bdiag_core.scene.Rgba8.rgb(0, 0, 0) }
+    let t = apply_spread(t_in, spread)
+    if t <= stops[0].offset { return stops[0].color }
+    let last = stops.len() - 1
+    if t >= stops[last].offset { return stops[last].color }
+    for i in 0..last {
+        let a = stops[i]
+        let b = stops[i + 1]
+        if t >= a.offset && t <= b.offset {
+            let span = b.offset - a.offset
+            let f = if span <= 1e-5 { 0.0 } else { (t - a.offset) / span }
+            let inv = 1.0 - f
+            return bdiag_core.scene.Rgba8 {
+                r: (a.color.r.to_f32() * inv + b.color.r.to_f32() * f + 0.5).to_u8(),
+                g: (a.color.g.to_f32() * inv + b.color.g.to_f32() * f + 0.5).to_u8(),
+                b: (a.color.b.to_f32() * inv + b.color.b.to_f32() * f + 0.5).to_u8(),
+                a: (a.color.a.to_f32() * inv + b.color.a.to_f32() * f + 0.5).to_u8(),
+            }
+        }
+    }
+    stops[last].color
+}
+
+priv fn invert_affine(m: bdiag_core.scene.Affine2D) -> bdiag_core.scene.Affine2D {
+    let det = m.a * m.d - m.b * m.c
+    if bdiag_core.math_det.abs_f32(det) < 1e-7 {
+        return bdiag_core.scene.Affine2D.identity()
+    }
+    let inv = 1.0 / det
+    bdiag_core.scene.Affine2D {
+        a: m.d * inv,
+        b: -m.b * inv,
+        c: -m.c * inv,
+        d: m.a * inv,
+        e: (m.c * m.f - m.d * m.e) * inv,
+        f: (m.b * m.e - m.a * m.f) * inv,
+    }
+}
+
+priv fn sample_paint(sc: bdiag_core.scene.Scene, paint: bdiag_core.scene.Paint, inv_xf: bdiag_core.scene.Affine2D, x_scene: f32, y_scene: f32, opacity: f32) -> bdiag_core.scene.Rgba8 {
+    let lx = bdiag_core.scene.Affine2D.apply_x(inv_xf, x_scene, y_scene)
+    let ly = bdiag_core.scene.Affine2D.apply_y(inv_xf, x_scene, y_scene)
+    let base = match paint {
+        .Solid(c) => c
+        .LinearGradient(id) => {
+            let idx = id.to_u64()
+            if idx < sc.defs.linear_grads.len() {
+                let lg = sc.defs.linear_grads[idx]
+                let dx = lg.x1 - lg.x0
+                let dy = lg.y1 - lg.y0
+                let d2 = dx * dx + dy * dy
+                let t = if d2 < 1e-6 { 0.0 } else { ((lx - lg.x0) * dx + (ly - lg.y0) * dy) / d2 }
+                sample_stops(lg.stops.view_of(), t, lg.spread)
+            } else { bdiag_core.scene.Rgba8.rgb(0, 0, 0) }
+        }
+        .RadialGradient(id) => {
+            let idx = id.to_u64()
+            if idx < sc.defs.radial_grads.len() {
+                let rg = sc.defs.radial_grads[idx]
+                let dx = lx - rg.cx
+                let dy = ly - rg.cy
+                let dist = bdiag_core.math_det.sqrt_f32(dx * dx + dy * dy)
+                let t = if rg.r < 1e-5 { 1.0 } else { dist / rg.r }
+                sample_stops(rg.stops.view_of(), t, rg.spread)
+            } else { bdiag_core.scene.Rgba8.rgb(0, 0, 0) }
+        }
+    }
+    if opacity < 0.999 {
+        bdiag_core.scene.Rgba8 {
+            r: base.r,
+            g: base.g,
+            b: base.b,
+            a: bdiag_core.math_det.clamp_f32(base.a.to_f32() * opacity + 0.5, 0.0, 255.0).to_u8(),
+        }
+    } else { base }
+}
+
+/// Adaptive Bezier flattening based on pixel chord length
+priv fn adaptive_steps(dist: f32) -> u64 {
+    let raw = bdiag_core.math_det.ceil_i32(dist * 0.35)
+    if raw < 6 { 6 } else if raw > 32 { 32 } else { raw.to_u64() }
+}
+
+priv fn flatten_path(cmds: [bdiag_core.scene.PathCmd], xf: bdiag_core.scene.Affine2D, scale: f32) -> Vec<(Vec<Pt>, bool)> {
+    let subpaths: Vec<(Vec<Pt>, bool)> = []
+    let cur: Vec<Pt> = []
+    let cx: f32 = 0.0
+    let cy: f32 = 0.0
+    let sx: f32 = 0.0
+    let sy: f32 = 0.0
+
+    for i in 0..cmds.len() {
+        match cmds[i] {
+            .MoveTo(x, y) => {
+                if cur.len() > 1 { subpaths.push((cur, false)) }
+                cur = []
+                let tx = bdiag_core.scene.Affine2D.apply_x(xf, x, y) * scale
+                let ty = bdiag_core.scene.Affine2D.apply_y(xf, x, y) * scale
+                cur.push(Pt { x: tx, y: ty })
+                cx = tx; cy = ty; sx = tx; sy = ty
+            }
+            .LineTo(x, y) => {
+                let tx = bdiag_core.scene.Affine2D.apply_x(xf, x, y) * scale
+                let ty = bdiag_core.scene.Affine2D.apply_y(xf, x, y) * scale
+                cur.push(Pt { x: tx, y: ty })
+                cx = tx; cy = ty
+            }
+            .QuadTo(qx, qy, x, y) => {
+                let tqx = bdiag_core.scene.Affine2D.apply_x(xf, qx, qy) * scale
+                let tqy = bdiag_core.scene.Affine2D.apply_y(xf, qx, qy) * scale
+                let tx = bdiag_core.scene.Affine2D.apply_x(xf, x, y) * scale
+                let ty = bdiag_core.scene.Affine2D.apply_y(xf, x, y) * scale
+                let chord = bdiag_core.math_det.abs_f32(tqx - cx) + bdiag_core.math_det.abs_f32(tqy - cy) + bdiag_core.math_det.abs_f32(tx - tqx) + bdiag_core.math_det.abs_f32(ty - tqy)
+                let steps = adaptive_steps(chord)
+                for k in 1..=steps {
+                    let t = k.to_f32() / steps.to_f32()
+                    let mt = 1.0 - t
+                    let px = mt * mt * cx + 2.0 * mt * t * tqx + t * t * tx
+                    let py = mt * mt * cy + 2.0 * mt * t * tqy + t * t * ty
+                    cur.push(Pt { x: px, y: py })
+                }
+                cx = tx; cy = ty
+            }
+            .CubicTo(c1x, c1y, c2x, c2y, x, y) => {
+                let t1x = bdiag_core.scene.Affine2D.apply_x(xf, c1x, c1y) * scale
+                let t1y = bdiag_core.scene.Affine2D.apply_y(xf, c1x, c1y) * scale
+                let t2x = bdiag_core.scene.Affine2D.apply_x(xf, c2x, c2y) * scale
+                let t2y = bdiag_core.scene.Affine2D.apply_y(xf, c2x, c2y) * scale
+                let tx = bdiag_core.scene.Affine2D.apply_x(xf, x, y) * scale
+                let ty = bdiag_core.scene.Affine2D.apply_y(xf, x, y) * scale
+                let chord = bdiag_core.math_det.abs_f32(t1x - cx) + bdiag_core.math_det.abs_f32(t1y - cy) + bdiag_core.math_det.abs_f32(t2x - t1x) + bdiag_core.math_det.abs_f32(t2y - t1y) + bdiag_core.math_det.abs_f32(tx - t2x) + bdiag_core.math_det.abs_f32(ty - t2y)
+                let steps = adaptive_steps(chord)
+                for k in 1..=steps {
+                    let t = k.to_f32() / steps.to_f32()
+                    let mt = 1.0 - t
+                    let mt2 = mt * mt
+                    let t2 = t * t
+                    let px = mt2 * mt * cx + 3.0 * mt2 * t * t1x + 3.0 * mt * t2 * t2x + t2 * t * tx
+                    let py = mt2 * mt * cy + 3.0 * mt2 * t * t1y + 3.0 * mt * t2 * t2y + t2 * t * ty
+                    cur.push(Pt { x: px, y: py })
+                }
+                cx = tx; cy = ty
+            }
+            .Close => {
+                if cur.len() > 1 {
+                    if bdiag_core.math_det.abs_f32(cx - sx) > 1e-4 || bdiag_core.math_det.abs_f32(cy - sy) > 1e-4 {
+                        cur.push(Pt { x: sx, y: sy })
+                    }
+                    subpaths.push((cur, true))
+                }
+                cur = []
+                cx = sx; cy = sy
+            }
+        }
+    }
+    if cur.len() > 1 { subpaths.push((cur, false)) }
+    subpaths
+}
+
+/// Rasterize subpaths into an alpha coverage mask (used for `<clipPath>`!)
+priv fn rasterize_coverage_mask(w: u32, h: u32, subpaths: [(Vec<Pt>, bool)], rule: bdiag_core.scene.FillRule) -> Vec<u8> {
+    let total = w.to_u64() * h.to_u64()
+    let mask: Vec<u8> = Vec.filled(total, 0)
+    let edges: Vec<Edge> = []
+    let min_y: f32 = h.to_f32()
+    let max_y: f32 = 0.0
+
+    for si in 0..subpaths.len() {
+        let (pts, _closed) = subpaths[si]
+        let n = pts.len()
+        if n < 2 { continue }
+        for i in 0..n {
+            let a = pts[i]
+            let b = if i + 1 < n { pts[i + 1] } else { pts[0] }
+            if bdiag_core.math_det.abs_f32(a.y - b.y) < 1e-5 { continue }
+            if a.y < b.y {
+                if a.y < min_y { min_y = a.y }
+                if b.y > max_y { max_y = b.y }
+                edges.push(Edge { x0: a.x, y0: a.y, x1: b.x, y1: b.y, dir: 1 })
+            } else {
+                if b.y < min_y { min_y = b.y }
+                if a.y > max_y { max_y = a.y }
+                edges.push(Edge { x0: b.x, y0: b.y, x1: a.x, y1: a.y, dir: -1 })
+            }
+        }
+    }
+    if edges.is_empty() { return mask }
+    let y_start = bdiag_core.math_det.safe_to_i32(bdiag_core.math_det.max_f32(0.0, min_y))
+    let y_end = bdiag_core.math_det.safe_to_i32(bdiag_core.math_det.min_f32((h - 1).to_f32(), max_y))
+    if y_start > y_end { return mask }
+
+    let w_u64 = w.to_u64()
+    let cov_row: Vec<f32> = Vec.filled(w_u64, 0.0)
+    let xs: Vec<f32> = []
+    let dirs: Vec<i32> = []
+
+    for yi in y_start..=y_end {
+        for x in 0..w_u64 { cov_row[x] = 0.0 }
+        for sub in 0..4u64 {
+            let sy = yi.to_f32() + (sub.to_f32() + 0.5) * 0.25
+            xs.clear()
+            dirs.clear()
+            for ei in 0..edges.len() {
+                let e = edges[ei]
+                if sy >= e.y0 && sy < e.y1 {
+                    let t = (sy - e.y0) / (e.y1 - e.y0)
+                    xs.push(e.x0 + t * (e.x1 - e.x0))
+                    dirs.push(e.dir)
+                }
+            }
+            let m = xs.len()
+            if m < 2 { continue }
+            for i in 1..m {
+                let kx = xs[i]; let kd = dirs[i]
+                loop (j: u64 = i) {
+                    if j == 0 || xs[j - 1] <= kx { xs[j] = kx; dirs[j] = kd; break }
+                    xs[j] = xs[j - 1]; dirs[j] = dirs[j - 1]
+                    continue(j - 1)
+                }
+            }
+            let winding: i32 = 0
+            for i in 0..(m - 1) {
+                winding += dirs[i]
+                let inside = if rule == .EvenOdd { (winding & 1) != 0 } else { winding != 0 }
+                if inside {
+                    let x0 = bdiag_core.math_det.clamp_f32(xs[i], 0.0, w.to_f32())
+                    let x1 = bdiag_core.math_det.clamp_f32(xs[i + 1], 0.0, w.to_f32())
+                    if x1 <= x0 { continue }
+                    let ix0 = bdiag_core.math_det.safe_to_i32(x0).to_u64()
+                    let ix1 = bdiag_core.math_det.safe_to_i32(x1).to_u64()
+                    if ix0 == ix1 && ix0 < w_u64 {
+                        cov_row[ix0] += (x1 - x0) * 0.25
+                    } else {
+                        if ix0 < w_u64 { cov_row[ix0] += (1.0 - (x0 - ix0.to_f32())) * 0.25 }
+                        let mid_end = if ix1 < w_u64 { ix1 } else { w_u64 }
+                        for xx in (ix0 + 1)..mid_end { cov_row[xx] += 0.25 }
+                        if ix1 < w_u64 { cov_row[ix1] += (x1 - ix1.to_f32()) * 0.25 }
+                    }
+                }
+            }
+        }
+        let row_off = yi.to_u64() * w_u64
+        for x in 0..w_u64 {
+            let c = cov_row[x]
+            if c > 0.002 {
+                mask[row_off + x] = bdiag_core.math_det.clamp_f32(c * 255.0 + 0.5, 0.0, 255.0).to_u8()
+            }
+        }
+    }
+    mask
+}
+
+/// 4x vertical supersampled analytical scanline filler with clip-mask intersection
+priv fn fill_subpaths(mut surf: Surface, sc: bdiag_core.scene.Scene, subpaths: [(Vec<Pt>, bool)], paint: bdiag_core.scene.Paint, rule: bdiag_core.scene.FillRule, inv_xf: bdiag_core.scene.Affine2D, scale: f32, opacity: f32, clip_mask: [u8]) {
+    let edges: Vec<Edge> = []
+    let min_y: f32 = surf.h.to_f32()
+    let max_y: f32 = 0.0
+
+    for si in 0..subpaths.len() {
+        let (pts, _closed) = subpaths[si]
+        let n = pts.len()
+        if n < 2 { continue }
+        for i in 0..n {
+            let a = pts[i]
+            let b = if i + 1 < n { pts[i + 1] } else { pts[0] }
+            if bdiag_core.math_det.abs_f32(a.y - b.y) < 1e-5 { continue }
+            if a.y < b.y {
+                if a.y < min_y { min_y = a.y }
+                if b.y > max_y { max_y = b.y }
+                edges.push(Edge { x0: a.x, y0: a.y, x1: b.x, y1: b.y, dir: 1 })
+            } else {
+                if b.y < min_y { min_y = b.y }
+                if a.y > max_y { max_y = a.y }
+                edges.push(Edge { x0: b.x, y0: b.y, x1: a.x, y1: a.y, dir: -1 })
+            }
+        }
+    }
+    if edges.is_empty() { return }
+
+    let y_start = bdiag_core.math_det.safe_to_i32(bdiag_core.math_det.max_f32(0.0, min_y))
+    let y_end = bdiag_core.math_det.safe_to_i32(bdiag_core.math_det.min_f32((surf.h - 1).to_f32(), max_y))
+    if y_start > y_end { return }
+
+    let w_u64 = surf.w.to_u64()
+    let has_clip = clip_mask.len() == w_u64 * surf.h.to_u64()
+    let cov_row: Vec<f32> = Vec.filled(w_u64, 0.0)
+    let xs: Vec<f32> = []
+    let dirs: Vec<i32> = []
+
+    for yi in y_start..=y_end {
+        for x in 0..w_u64 { cov_row[x] = 0.0 }
+        for sub in 0..4u64 {
+            let sy = yi.to_f32() + (sub.to_f32() + 0.5) * 0.25
+            xs.clear()
+            dirs.clear()
+            for ei in 0..edges.len() {
+                let e = edges[ei]
+                if sy >= e.y0 && sy < e.y1 {
+                    let t = (sy - e.y0) / (e.y1 - e.y0)
+                    xs.push(e.x0 + t * (e.x1 - e.x0))
+                    dirs.push(e.dir)
+                }
+            }
+            let m = xs.len()
+            if m < 2 { continue }
+            for i in 1..m {
+                let kx = xs[i]; let kd = dirs[i]
+                loop (j: u64 = i) {
+                    if j == 0 || xs[j - 1] <= kx { xs[j] = kx; dirs[j] = kd; break }
+                    xs[j] = xs[j - 1]; dirs[j] = dirs[j - 1]
+                    continue(j - 1)
+                }
+            }
+            let winding: i32 = 0
+            for i in 0..(m - 1) {
+                winding += dirs[i]
+                let inside = if rule == .EvenOdd { (winding & 1) != 0 } else { winding != 0 }
+                if inside {
+                    let x0 = bdiag_core.math_det.clamp_f32(xs[i], 0.0, surf.w.to_f32())
+                    let x1 = bdiag_core.math_det.clamp_f32(xs[i + 1], 0.0, surf.w.to_f32())
+                    if x1 <= x0 { continue }
+                    let ix0 = bdiag_core.math_det.safe_to_i32(x0).to_u64()
+                    let ix1 = bdiag_core.math_det.safe_to_i32(x1).to_u64()
+                    if ix0 == ix1 && ix0 < w_u64 {
+                        cov_row[ix0] += (x1 - x0) * 0.25
+                    } else {
+                        if ix0 < w_u64 { cov_row[ix0] += (1.0 - (x0 - ix0.to_f32())) * 0.25 }
+                        let mid_end = if ix1 < w_u64 { ix1 } else { w_u64 }
+                        for xx in (ix0 + 1)..mid_end { cov_row[xx] += 0.25 }
+                        if ix1 < w_u64 { cov_row[ix1] += (x1 - ix1.to_f32()) * 0.25 }
+                    }
+                }
+            }
+        }
+        let y_u32 = yi.to_u32()
+        let row_off = yi.to_u64() * w_u64
+        let y_scene = (yi.to_f32() + 0.5) / scale
+        for x in 0..w_u64 {
+            let c = cov_row[x]
+            if c > 0.002 {
+                let eff_c = if has_clip { c * (clip_mask[row_off + x].to_f32() / 255.0) } else { c }
+                if eff_c > 0.002 {
+                    let col = sample_paint(sc, paint, inv_xf, (x.to_f32() + 0.5) / scale, y_scene, opacity)
+                    blend_pixel(mut surf, x.to_u32(), y_u32, col, eff_c)
+                }
+            }
+        }
+    }
+}
+
+/// Ensure polygon has consistent positive winding so overlapping stroke quads/caps/joins NEVER cancel under NonZero fill!
+priv fn push_positive_poly(mut polys: Vec<(Vec<Pt>, bool)>, move poly: Vec<Pt>) {
+    let n = poly.len()
+    if n < 3 { return }
+    let area2: f32 = 0.0
+    for i in 0..n {
+        let a = poly[i]
+        let b = if i + 1 < n { poly[i + 1] } else { poly[0] }
+        area2 += a.x * b.y - b.x * a.y
+    }
+    if area2 < 0.0 {
+        let rev: Vec<Pt> = Vec.with_capacity(n)
+        for i in 0..n { rev.push(poly[n - 1 - i]) }
+        polys.push((move rev, true))
+    } else if area2 > 1e-6 {
+        polys.push((move poly, true))
+    }
+}
+
+priv fn push_round_cap_poly(mut polys: Vec<(Vec<Pt>, bool)>, cx: f32, cy: f32, r: f32) {
+    let poly: Vec<Pt> = Vec.with_capacity(12)
+    for k in 0..12u64 {
+        let a = (k.to_f32() / 12.0) * bdiag_core.math_det.TWO_PI
+        poly.push(Pt { x: cx + r * bdiag_core.math_det.cos_f32(a), y: cy + r * bdiag_core.math_det.sin_f32(a) })
+    }
+    push_positive_poly(mut polys, move poly)
+}
+
+priv fn push_segment_quad(mut polys: Vec<(Vec<Pt>, bool)>, p0: Pt, p1: Pt, half_w: f32, cap: bdiag_core.scene.LineCap, cap_start: bool, cap_end: bool) {
+    let dx = p1.x - p0.x
+    let dy = p1.y - p0.y
+    let seg_len = bdiag_core.math_det.sqrt_f32(dx * dx + dy * dy)
+    if seg_len < 1e-4 { return }
+    let ux = dx / seg_len
+    let uy = dy / seg_len
+    let nx = -uy * half_w
+    let ny = ux * half_w
+
+    let ext0: f32 = if cap_start && cap == .Square { half_w } else { 0.0 }
+    let ext1: f32 = if cap_end && cap == .Square { half_w } else { 0.0 }
+    let ax = p0.x - ux * ext0
+    let ay = p0.y - uy * ext0
+    let bx = p1.x + ux * ext1
+    let by = p1.y + uy * ext1
+
+    let quad: Vec<Pt> = [
+        Pt { x: ax - nx, y: ay - ny },
+        Pt { x: bx - nx, y: by - ny },
+        Pt { x: bx + nx, y: by + ny },
+        Pt { x: ax + nx, y: ay + ny },
+    ]
+    push_positive_poly(mut polys, move quad)
+    if cap_start && cap == .Round { push_round_cap_poly(mut polys, p0.x, p0.y, half_w) }
+    if cap_end && cap == .Round { push_round_cap_poly(mut polys, p1.x, p1.y, half_w) }
+}
+
+/// Apply `stroke-dasharray` + `stroke-dashoffset` + `LineCap` + `LineJoin` cleanly
+priv fn stroke_subpaths(mut surf: Surface, sc: bdiag_core.scene.Scene, subpaths: [(Vec<Pt>, bool)], paint: bdiag_core.scene.Paint, style: bdiag_core.scene.StrokeStyle, inv_xf: bdiag_core.scene.Affine2D, scale: f32, opacity: f32, clip_mask: [u8]) {
+    let half_w = bdiag_core.math_det.max_f32(style.width * scale * 0.5, 0.5)
+    let has_dash = !style.dash_array.is_empty()
+    let quad_paths: Vec<(Vec<Pt>, bool)> = []
+
+    let dash_sum: f32 = 0.0
+    if has_dash {
+        for di in 0..style.dash_array.len() {
+            dash_sum += bdiag_core.math_det.max_f32(style.dash_array[di] * scale, 1.0)
+        }
+    }
+
+    for si in 0..subpaths.len() {
+        let (pts, closed) = subpaths[si]
+        let npts = pts.len()
+        if npts < 2 { continue }
+
+        // Initialize dash phase honoring `dash_offset`
+        let dash_idx: u64 = 0
+        let dash_rem: f32 = if has_dash { bdiag_core.math_det.max_f32(style.dash_array[0] * scale, 1.0) } else { 1e9 }
+        let drawing = true
+        if has_dash && dash_sum > 1e-4 && style.dash_offset != 0.0 {
+            let off = style.dash_offset * scale
+            let wrapped = off - bdiag_core.math_det.floor_i32(off / dash_sum).to_f32() * dash_sum
+            loop (rem_off: f32 = wrapped, steps: u32 = 0) {
+                if rem_off <= 1e-4 || steps >= 256 { break }
+                if rem_off >= dash_rem {
+                    let next_r = rem_off - dash_rem
+                    dash_idx = (dash_idx + 1) % style.dash_array.len()
+                    dash_rem = bdiag_core.math_det.max_f32(style.dash_array[dash_idx] * scale, 1.0)
+                    drawing = !drawing
+                    continue(next_r, steps + 1)
+                } else {
+                    dash_rem -= rem_off
+                    break
+                }
+            }
+        }
+
+        for i in 0..(npts - 1) {
+            let a = pts[i]
+            let b = pts[i + 1]
+            let dx = b.x - a.x
+            let dy = b.y - a.y
+            let seg_len = bdiag_core.math_det.sqrt_f32(dx * dx + dy * dy)
+            if seg_len < 1e-4 { continue }
+
+            if !has_dash {
+                let is_first = !closed && i == 0
+                let is_last = !closed && i + 2 == npts
+                push_segment_quad(mut quad_paths, a, b, half_w, style.cap, is_first, is_last)
+                // Fill corner join (prevents outer notches on orthogonal bends!)
+                if i > 0 || closed {
+                    if style.join == .Round {
+                        push_round_cap_poly(mut quad_paths, a.x, a.y, half_w)
+                    } else {
+                        // Bevel / Miter join octagon fill at vertex
+                        let prev = if i > 0 { pts[i - 1] } else { pts[npts - 2] }
+                        let pdx = a.x - prev.x
+                        let pdy = a.y - prev.y
+                        let plen = bdiag_core.math_det.sqrt_f32(pdx * pdx + pdy * pdy)
+                        if plen > 1e-4 {
+                            let pnx = (-pdy / plen) * half_w
+                            let pny = (pdx / plen) * half_w
+                            let nnx = (-dy / seg_len) * half_w
+                            let nny = (dx / seg_len) * half_w
+                            let jpoly: Vec<Pt> = [
+                                a,
+                                Pt { x: a.x + pnx, y: a.y + pny },
+                                Pt { x: a.x + nnx, y: a.y + nny },
+                            ]
+                            let jpoly2: Vec<Pt> = [
+                                a,
+                                Pt { x: a.x - pnx, y: a.y - pny },
+                                Pt { x: a.x - nnx, y: a.y - nny },
+                            ]
+                            push_positive_poly(mut quad_paths, move jpoly)
+                            push_positive_poly(mut quad_paths, move jpoly2)
+                        }
+                    }
+                }
+            } else {
+                loop (cur_p: f32 = 0.0, iters: u32 = 0) {
+                    if cur_p >= seg_len - 1e-4 || iters >= 65_536 { break }
+                    let step = bdiag_core.math_det.min_f32(dash_rem, seg_len - cur_p)
+                    if drawing && step > 0.25 {
+                        let t0 = cur_p / seg_len
+                        let t1 = (cur_p + step) / seg_len
+                        let p0 = Pt { x: a.x + dx * t0, y: a.y + dy * t0 }
+                        let p1 = Pt { x: a.x + dx * t1, y: a.y + dy * t1 }
+                        push_segment_quad(mut quad_paths, p0, p1, half_w, style.cap, true, true)
+                    }
+                    let next_p = cur_p + step
+                    dash_rem -= step
+                    if dash_rem <= 1e-4 {
+                        dash_idx = (dash_idx + 1) % style.dash_array.len()
+                        dash_rem = bdiag_core.math_det.max_f32(style.dash_array[dash_idx] * scale, 1.0)
+                        drawing = !drawing
+                    }
+                    continue(next_p, iters + 1)
+                }
+            }
+        }
+    }
+    if !quad_paths.is_empty() {
+        fill_subpaths(mut surf, sc, quad_paths.view_of(), paint, .NonZero, inv_xf, scale, opacity, clip_mask)
+    }
+}
+
+priv fn node_z_index(sc: bdiag_core.scene.Scene, idx: u64) -> i32 {
+    if idx >= sc.nodes.len() { return 0 }
+    match sc.nodes[idx] {
+        .Group(g) => g.z_index
+        _ => 0
+    }
+}
+
+priv fn sort_children_by_z(sc: bdiag_core.scene.Scene, children: [bdiag_core.scene.NodeIdx]) -> Vec<u64> {
+    let order: Vec<u64> = Vec.with_capacity(children.len())
+    let needs_sort = false
+    for i in 0..children.len() {
+        let id = children[i].raw.to_u64()
+        if node_z_index(sc, id) != 0 { needs_sort = true }
+        order.push(id)
+    }
+    if !needs_sort || order.len() <= 1 { return order }
+    for i in 1..order.len() {
+        let key_id = order[i]
+        let key_z = node_z_index(sc, key_id)
+        loop (j: u64 = i) {
+            if j == 0 || node_z_index(sc, order[j - 1]) <= key_z { order[j] = key_id; break }
+            order[j] = order[j - 1]
+            continue(j - 1)
+        }
+    }
+    order
+}
+
+priv fn run_start_x(run: bdiag_core.scene.GlyphRunData) -> f32 {
+    match run.anchor {
+        .Start => run.origin_x
+        .Middle => {
+            let tw: f32 = 0.0
+            for i in 0..run.glyphs.len() { tw += run.glyphs[i].x_adv }
+            run.origin_x - tw * 0.5
+        }
+        .End => {
+            let tw: f32 = 0.0
+            for i in 0..run.glyphs.len() { tw += run.glyphs[i].x_adv }
+            run.origin_x - tw
+        }
+    }
+}
+
+priv fn raster_node(mut surf: Surface, sc: bdiag_core.scene.Scene, idx: u64, xf: bdiag_core.scene.Affine2D, opacity: f32, scale: f32, fonts: bdiag_core.font.FontRegistry, clip_mask: [u8]) fails { bdiag_core.error.EngineError } {
+    if idx >= sc.nodes.len() { return }
+    match sc.nodes[idx] {
+        .Group(g) => {
+            let next_xf = bdiag_core.scene.Affine2D.mul(xf, g.transform)
+            let next_op = opacity * g.opacity
+            let ordered = sort_children_by_z(sc, g.children.view_of())
+            match g.clip {
+                .Some(cid) if cid.raw.to_u64() < sc.defs.clips.len() => {
+                    let cdef = sc.defs.clips[cid.raw.to_u64()]
+                    let csubs = flatten_path(cdef.cmds.view_of(), next_xf, scale)
+                    let local_mask = rasterize_coverage_mask(surf.w, surf.h, csubs.view_of(), cdef.rule)
+                    if clip_mask.len() == local_mask.len() {
+                        for k in 0..local_mask.len() {
+                            local_mask[k] = ((local_mask[k].to_u32() * clip_mask[k].to_u32() + 127) / 255).to_u8()
+                        }
+                    }
+                    for ci in 0..ordered.len() {
+                        raster_node(mut surf, sc, ordered[ci], next_xf, next_op, scale, fonts, local_mask.view_of())?
+                    }
+                }
+                _ => {
+                    for ci in 0..ordered.len() {
+                        raster_node(mut surf, sc, ordered[ci], next_xf, next_op, scale, fonts, clip_mask)?
+                    }
+                }
+            }
+        }
+        .Path(p) => {
+            let inv_xf = invert_affine(xf)
+            let subs = flatten_path(p.cmds.view_of(), xf, scale)
+            match p.fill {
+                .Some(paint) => fill_subpaths(mut surf, sc, subs.view_of(), paint, p.fill_rule, inv_xf, scale, opacity, clip_mask)
+                .None => {}
+            }
+            match p.stroke {
+                .Some(paint) => stroke_subpaths(mut surf, sc, subs.view_of(), paint, p.stroke_style, inv_xf, scale, opacity, clip_mask)
+                .None => {}
+            }
+        }
+        .GlyphRun(run) => {
+            let inv_xf = invert_affine(xf)
+            let cx = run_start_x(run)
+            let col = bdiag_core.scene.Rgba8 {
+                r: run.fill.r,
+                g: run.fill.g,
+                b: run.fill.b,
+                a: bdiag_core.math_det.clamp_f32(run.fill.a.to_f32() * opacity + 0.5, 0.0, 255.0).to_u8(),
+            }
+            for gi in 0..run.glyphs.len() {
+                let g = run.glyphs[gi]
+                if g.codepoint <= 32 || bdiag_core.font.is_zero_width_codepoint(g.codepoint) {
+                    cx += g.x_adv
+                    continue
+                }
+                match bdiag_core.font.FontRegistry.find_outline_face(fonts, g.codepoint) {
+                    .Some((fi, gid)) => {
+                        let cmds: Vec<bdiag_core.scene.PathCmd> = []
+                        if !bdiag_core.font.SfntFace.emit_outline(fonts.faces[fi], gid, cx + g.x_off, run.origin_y + g.y_off, run.size_pt, mut cmds) {
+                            fail .FontError("failed to extract outline for ${format_codepoint_hex(g.codepoint)}")
+                        }
+                        if !cmds.is_empty() {
+                            let subs = flatten_path(cmds.view_of(), xf, scale)
+                            fill_subpaths(mut surf, sc, subs.view_of(), .Solid(col), .NonZero, inv_xf, scale, 1.0, clip_mask)
+                        }
+                    }
+                    .None => {
+                        fail .FontError("missing glyph outline for ${format_codepoint_hex(g.codepoint)} in PNG output; supply a font with --font / registerFont()")
+                    }
+                }
+                cx += g.x_adv
+            }
+        }
+    }
+}
+
+pub fn render_png(sc: bdiag_core.scene.Scene, fonts: bdiag_core.font.FontRegistry, scale_in: f32) -> Vec<u8> fails { bdiag_core.error.EngineError } {
+    if !bdiag_core.math_det.is_finite_f32(scale_in) || scale_in < 1.0 || scale_in > 4.0 {
+        fail .ParseError(1, 1, "scale must be a finite number between 1.0 and 4.0")
+    }
+    let scale = scale_in
+    let w = bdiag_core.math_det.ceil_i32(sc.width * scale)
+    let h = bdiag_core.math_det.ceil_i32(sc.height * scale)
+    if w <= 0 || h <= 0 || w.to_u32() > bdiag_core.error.MAX_CANVAS_SIDE || h.to_u32() > bdiag_core.error.MAX_CANVAS_SIDE {
+        fail .LimitExceeded("raster dimensions exceed MAX_CANVAS_SIDE (16384)")
+    }
+    let pixels = w.to_u64() * h.to_u64()
+    if pixels > bdiag_core.error.MAX_CANVAS_PIXELS {
+        fail .LimitExceeded("raster pixel count exceeds MAX_CANVAS_PIXELS (64M)")
+    }
+
+    let surf = Surface.new(w.to_u32(), h.to_u32(), sc.background)
+    let empty_clip: [u8; 0] = []
+    raster_node(mut surf, sc, sc.root.raw.to_u64(), bdiag_core.scene.Affine2D.identity(), 1.0, scale, fonts, empty_clip)?
+
+    let img = image.Image { w: surf.w, h: surf.h, pixels: move surf.px }
+    try { image.png_encode(img)? } catch { _ => fail .EncodeError("PNG encoding failed") }
+}

@@ -1,0 +1,275 @@
+namespace bdiag_core.kroki
+
+// Pure-Blood (`caps: []`) Kroki-compatible HTTP API router & codec.
+// Implements:
+//   - GET  /health
+//   - GET  /{diagram_type}/{output_format}/{deflate_base64url}
+//   - POST /{diagram_type}/{output_format}  (text/plain or application/json)
+//   - POST /                                (application/json)
+// TLS termination is intentionally delegated to a reverse proxy (Caddy/nginx/Envoy);
+// unaudited `pkg/tls` is NEVER used.
+
+pub struct KrokiReply {
+    pub status: u16
+    pub content_type: str
+    pub body: Vec<u8>
+}
+
+@derive(std.Json)
+priv struct KrokiJsonBody {
+    diagram_source: str
+    diagram_type: Option<str> = .None
+    output_format: Option<str> = .None
+}
+
+/// RFC 8259 compliant JSON string escaping (escapes `"`, `\`, and all control chars `< 0x20`)
+priv fn json_escape(s: str) -> str {
+    let hex: [u8; 16] = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102]
+    let b = std.bytes.Bytes.with_capacity(s.len() + 8)
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == 34 { b.push_str("\\\"") }
+        else if c == 92 { b.push_str("\\\\") }
+        else if c == 10 { b.push_str("\\n") }
+        else if c == 13 { b.push_str("\\r") }
+        else if c == 9 { b.push_str("\\t") }
+        else if c < 32 {
+            b.push_str("\\u00")
+            b.push_byte(hex[((c >> 4) & 15).to_u64()])
+            b.push_byte(hex[(c & 15).to_u64()])
+        } else {
+            b.push_byte(c)
+        }
+    }
+    b.to_str() ?? ""
+}
+
+priv fn json_err(status: u16, msg: str) -> KrokiReply {
+    let clean = json_escape(msg)
+    KrokiReply {
+        status,
+        content_type: "application/json; charset=utf-8",
+        body: std.bytes.of_str("{\"error\":\"$clean\"}\n"),
+    }
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= 48 && b <= 57 { .Some(b - 48) }
+    else if b >= 65 && b <= 70 { .Some(b - 55) }
+    else if b >= 97 && b <= 102 { .Some(b - 87) }
+    else { .None }
+}
+
+priv fn percent_decode(s: str) -> str {
+    let n = s.len()
+    let b = std.bytes.Bytes.with_capacity(n)
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        if s.byte(i) == 37 && i + 2 < n {
+            match (hex_nibble(s.byte(i + 1)), hex_nibble(s.byte(i + 2))) {
+                (.Some(hi), .Some(lo)) => {
+                    b.push_byte((hi << 4) | lo)
+                    continue(i + 3)
+                }
+                _ => {}
+            }
+        }
+        b.push_byte(s.byte(i))
+        continue(i + 1)
+    }
+    b.to_str() ?? s.clone()
+}
+
+priv fn parse_diagram_type(t: str) -> Option<bdiag_core.dsl_mermaid.DslKind> {
+    if t == "mermaid" { .Some(.Mermaid) }
+    else if t == "tex" || t == "latex" || t == "math" { .Some(.Tex) }
+    else if t == "auto" { .Some(.Auto) }
+    else { .None }
+}
+
+priv fn parse_output_format(f: str) -> Option<(bdiag_core.OutputFormat, str)> {
+    if f == "svg" { .Some((.Svg, "image/svg+xml; charset=utf-8")) }
+    else if f == "png" { .Some((.Png, "image/png")) }
+    else if f == "pdf" { .Some((.Pdf, "application/pdf")) }
+    else if f == "txt" || f == "ansi" { .Some((.Ansi, "text/plain; charset=utf-8")) }
+    else { .None }
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 65 && c <= 90 { b.push_byte(c + 32) } else { b.push_byte(c) }
+    }
+    b.to_str() ?? s
+}
+
+/// Decode Kroki URL payload: URL percent-decode -> strict Base64url -> RFC 1950 zlib/deflate -> UTF-8
+pub fn decode_kroki_payload(encoded_in: str) -> str fails { bdiag_core.error.EngineError } {
+    let encoded = percent_decode(encoded_in)
+    let raw = bdiag_core.builtin_fonts.decode_base64_strict(encoded)?
+    if raw.is_empty() {
+        fail .ParseError(1, 1, "empty base64 payload")
+    }
+    let hint = if raw.len() > 524_288 { bdiag_core.error.MAX_INPUT_BYTES } else { raw.len() * 4 }
+    let infl_opts = std.compress.deflate.Options {
+        max_out: bdiag_core.error.MAX_INPUT_BYTES,
+        max_blocks: 100_000,
+        size_hint: hint,
+    }
+    let inflated = match try std.compress.deflate.inflate_zlib(raw.view_of(), infl_opts) {
+        .Ok(v) => v
+        .Err(e1) => {
+            match e1 {
+                .OutputTooLarge => fail .LimitExceeded("decompressed Kroki payload exceeds 2 MiB limit")
+                .BlockLimit => fail .LimitExceeded("decompressed Kroki payload exceeds block limit")
+                _ => {
+                    match try std.compress.deflate.inflate(raw.view_of(), infl_opts) {
+                        .Ok(v) => v
+                        .Err(e2) => {
+                            match e2 {
+                                .OutputTooLarge => fail .LimitExceeded("decompressed Kroki payload exceeds 2 MiB limit")
+                                .BlockLimit => fail .LimitExceeded("decompressed Kroki payload exceeds block limit")
+                                _ => fail .ParseError(1, 1, "invalid zlib/deflate stream in Kroki URL")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    try { std.text.from_utf8(inflated)? } catch { _ => fail .ParseError(1, 1, "decoded Kroki payload is not valid UTF-8") }
+}
+
+priv fn strip_query(path: str) -> str {
+    match try path.find("?") {
+        .Ok(q) => {
+            let b = std.bytes.Bytes.with_capacity(q)
+            for i in 0..q { b.push_byte(path.byte(i)) }
+            b.to_str() ?? path
+        }
+        .Err(_) => path.clone()
+    }
+}
+
+priv fn render_reply(src: str, dsl: bdiag_core.dsl_mermaid.DslKind, fmt: bdiag_core.OutputFormat, ct: str, fonts: bdiag_core.font.FontRegistry) -> KrokiReply {
+    let opts = bdiag_core.RenderOptions {
+        dsl,
+        format: fmt,
+        scale: 2.0,
+        outline_text: false,
+        verify_geometry: false,
+    }
+    match try bdiag_core.render(src, opts, fonts) {
+        .Ok(res) => KrokiReply { status: 200, content_type: ct.clone(), body: move res.bytes }
+        .Err(e) => {
+            let code: u16 = match e {
+                .LimitExceeded(_) => 413
+                .BudgetExceeded(_) => 422
+                .FontError(_) => 422
+                .InvalidGeometry(_) => 422
+                .UnsupportedDiagram(_) => 400
+                .ParseError(_, _, _) => 400
+                _ => 500
+            }
+            json_err(code, bdiag_core.error.EngineError.message(e))
+        }
+    }
+}
+
+/// Sans-I/O Kroki API request dispatcher (callable from HTTP server, Wasm, or unit tests)
+pub fn handle_request(method: str, raw_path: str, content_type: str, body: [u8], fonts: bdiag_core.font.FontRegistry) -> KrokiReply {
+    if body.len() > bdiag_core.error.MAX_INPUT_BYTES {
+        return json_err(413, "request body exceeds 2 MiB limit")
+    }
+    let path = strip_query(raw_path)
+
+    if path == "/health" || path == "/healthz" {
+        if method != "GET" { return json_err(405, "method not allowed") }
+        return KrokiReply {
+            status: 200,
+            content_type: "application/json; charset=utf-8",
+            body: std.bytes.of_str("{\"status\":\"ok\",\"engine\":\"bdiag\",\"version\":\"0.1.0\",\"diagrams\":[\"mermaid\",\"tex\"]}\n"),
+        }
+    }
+
+    if path == "/" {
+        if method != "POST" { return json_err(405, "use POST / with application/json") }
+        let body_str = match try std.text.from_utf8_slice(body) {
+            .Ok(s) => s
+            .Err(_) => return json_err(400, "body is not valid UTF-8")
+        }
+        let req = match try std.json.decode<KrokiJsonBody>(body_str) {
+            .Ok(r) => r
+            .Err(_) => return json_err(400, "invalid Kroki JSON body")
+        }
+        let dt = req.diagram_type ?? "auto"
+        let of = req.output_format ?? "svg"
+        let dsl = match parse_diagram_type(dt) {
+            .Some(d) => d
+            .None => return json_err(404, "unsupported diagram_type: $dt")
+        }
+        let (fmt, ct) = match parse_output_format(of) {
+            .Some(pair) => pair
+            .None => return json_err(400, "unsupported output_format: $of")
+        }
+        return render_reply(req.diagram_source, dsl, fmt, ct, fonts)
+    }
+
+    let segs_raw = path.split("/")
+    let segs: Vec<str> = []
+    for i in 0..segs_raw.len() {
+        let s = segs_raw[i].trim()
+        if !s.is_empty() { segs.push(s) }
+    }
+
+    if segs.len() < 2 {
+        return json_err(404, "route not found; use /{diagram_type}/{output_format}")
+    }
+    let dsl = match parse_diagram_type(segs[0]) {
+        .Some(d) => d
+        .None => return json_err(404, "unknown diagram_type: ${segs[0]}")
+    }
+    let (fmt, ct) = match parse_output_format(segs[1]) {
+        .Some(pair) => pair
+        .None => return json_err(400, "unsupported output_format: ${segs[1]}")
+    }
+
+    if method == "GET" {
+        if segs.len() < 3 {
+            return json_err(400, "missing deflate+base64url payload in GET path")
+        }
+        if segs.len() > 3 {
+            return json_err(404, "route not found; use /{diagram_type}/{output_format}/{payload}")
+        }
+        let src = match try decode_kroki_payload(segs[2]) {
+            .Ok(s) => s
+            .Err(e) => {
+                let code: u16 = match e {
+                    .LimitExceeded(_) => 413
+                    _ => 400
+                }
+                return json_err(code, bdiag_core.error.EngineError.message(e))
+            }
+        }
+        return render_reply(src, dsl, fmt, ct, fonts)
+    }
+
+    if method == "POST" {
+        let body_str = match try std.text.from_utf8_slice(body) {
+            .Ok(s) => s
+            .Err(_) => return json_err(400, "body is not valid UTF-8")
+        }
+        let src = if ascii_lower(content_type).contains("application/json") {
+            match try std.json.decode<KrokiJsonBody>(body_str) {
+                .Ok(r) => r.diagram_source
+                .Err(_) => return json_err(400, "invalid JSON body")
+            }
+        } else {
+            body_str
+        }
+        return render_reply(src, dsl, fmt, ct, fonts)
+    }
+
+    json_err(405, "method not allowed: $method")
+}

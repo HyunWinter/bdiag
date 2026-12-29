@@ -1,0 +1,7 @@
+node_modules/
+*.tgz
+__pycache__/
+*.pyc
+engine/out/
+engine/.blood/
+packages/bdiag-wasm/dist/bdiag.wasm

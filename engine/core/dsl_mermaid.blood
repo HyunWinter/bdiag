@@ -1,0 +1,114 @@
+namespace bdiag_core.dsl_mermaid
+
+@derive(Copy, Eq)
+pub enum DslKind {
+    Auto
+    Mermaid
+    Tex
+}
+
+/// Strip optional Mermaid YAML frontmatter (`--- ... ---`) and `%%{init: ...}%%` directives
+priv fn preprocess_mermaid(src: str) -> str {
+    let lines = src.lines()
+    let n = lines.len()
+    let start: u64 = 0
+    // Skip leading blank lines
+    loop (i: u64 = 0) {
+        if i < n && lines[i].trim().is_empty() { continue(i + 1) }
+        start = i
+        break
+    }
+    // Strip YAML frontmatter block `--- ... ---`
+    if start < n && lines[start].trim() == "---" {
+        let close_idx = for j in (start + 1)..n {
+            if lines[j].trim() == "---" { break j }
+        } else { n }
+        if close_idx < n {
+            start = close_idx + 1
+        }
+    }
+    let out = ""
+    for i in start..n {
+        let t = lines[i].trim()
+        if t.starts_with("%%{") && t.ends_with("}%%") { continue }
+        if t.starts_with("accTitle:") || t.starts_with("accDescr:") { continue }
+        out.push(lines[i])
+        out.push("\n")
+    }
+    out
+}
+
+priv fn first_non_comment_line(src: str) -> str {
+    let lines = src.lines()
+    for i in 0..lines.len() {
+        let ln = lines[i].trim()
+        if !ln.is_empty() && !ln.starts_with("%%") {
+            return ln
+        }
+    }
+    ""
+}
+
+priv fn strip_utf8_bom(s: str) -> str {
+    if s.len() >= 3 && s.byte(0) == 0xEF && s.byte(1) == 0xBB && s.byte(2) == 0xBF {
+        let b = std.bytes.Bytes.with_capacity(s.len() - 3)
+        for i in 3..s.len() { b.push_byte(s.byte(i)) }
+        return b.to_str() ?? s.clone()
+    }
+    s.clone()
+}
+
+pub fn compile_to_scene(src_in: str, dsl: DslKind, fonts: bdiag_core.font.FontRegistry) -> bdiag_core.scene.Scene fails { bdiag_core.error.EngineError } {
+    if src_in.len() > bdiag_core.error.MAX_INPUT_BYTES {
+        fail .LimitExceeded("input exceeds MAX_INPUT_BYTES (2 MiB)")
+    }
+    let no_bom = strip_utf8_bom(src_in)
+    let src = if dsl == .Tex { no_bom } else { preprocess_mermaid(no_bom) }
+    let head = first_non_comment_line(src)
+    if head.is_empty() {
+        fail .ParseError(1, 1, "empty diagram input")
+    }
+
+    if dsl == .Tex || (dsl == .Auto && (head.starts_with("\\") || head.starts_with("$"))) {
+        let cleaned = src.trim()
+        if cleaned.starts_with("$$") && cleaned.ends_with("$$") && cleaned.len() > 4 {
+            let b = std.bytes.Bytes.with_capacity(cleaned.len() - 4)
+            for i in 2..(cleaned.len() - 2) { b.push_byte(cleaned.byte(i)) }
+            cleaned = b.to_str() ?? cleaned
+        } else if cleaned.starts_with("$") && cleaned.ends_with("$") && cleaned.len() > 2 {
+            let b = std.bytes.Bytes.with_capacity(cleaned.len() - 2)
+            for i in 1..(cleaned.len() - 1) { b.push_byte(cleaned.byte(i)) }
+            cleaned = b.to_str() ?? cleaned
+        }
+        return bdiag_core.dsl_diagrams.parse_and_layout_tex(cleaned, fonts)?
+    }
+
+    // Mermaid 7 MVP diagram kinds
+    if head.starts_with("flowchart") || head.starts_with("graph") {
+        let g = bdiag_core.dsl_flowchart.parse_flowchart(src)?
+        return bdiag_core.layout_sugiyama.layout_graph(mut g, fonts)
+    }
+    if head == "sequenceDiagram" {
+        return bdiag_core.dsl_sequence.parse_and_layout_sequence(src, fonts)?
+    }
+    if head == "stateDiagram" || head == "stateDiagram-v2" {
+        let g = bdiag_core.dsl_diagrams.parse_state(src)?
+        return bdiag_core.layout_sugiyama.layout_graph(mut g, fonts)
+    }
+    if head == "classDiagram" || head == "classDiagram-v2" {
+        let g = bdiag_core.dsl_diagrams.parse_class(src)?
+        return bdiag_core.layout_sugiyama.layout_graph(mut g, fonts)
+    }
+    if head == "erDiagram" {
+        let g = bdiag_core.dsl_diagrams.parse_er(src)?
+        return bdiag_core.layout_sugiyama.layout_graph(mut g, fonts)
+    }
+    if head == "gantt" {
+        return bdiag_core.dsl_diagrams.parse_and_layout_gantt(src, fonts)?
+    }
+    if head.starts_with("pie") {
+        return bdiag_core.dsl_diagrams.parse_and_layout_pie(src, fonts)?
+    }
+
+    fail .UnsupportedDiagram("unrecognized header '$head'")
+}

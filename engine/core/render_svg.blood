@@ -1,0 +1,368 @@
+﻿namespace bdiag_core.render_svg
+
+// Static XSS-safe SVG 1.1 Emitter directly from Vector Scene IR (`caps: []`).
+// Supports `<linearGradient>`, `<radialGradient>` (with spreadMethod), `<clipPath>`,
+// `stroke-dasharray`, z-index ordering, XML 1.0 control-char stripping, `<text>` (default)
+// and `--outline-text` (`<path>` via TrueType `glyf` and CFF1 `CFF ` outlines).
+
+priv fn push_num(mut out: str, v: f32) {
+    let s = bdiag_core.math_det.snap_pt(v)
+    std.text.push_f32_shortest(mut out, s)
+}
+
+priv fn push_hex_byte(mut out: str, b: u8) {
+    let hex: [u8; 16] = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102]
+    let hi = ((b >> 4) & 15).to_u64()
+    let lo = (b & 15).to_u64()
+    let buf = std.bytes.Bytes.with_capacity(2)
+    buf.push_byte(hex[hi])
+    buf.push_byte(hex[lo])
+    out.push(buf.to_str() ?? "00")
+}
+
+priv fn push_rgba_hex(mut out: str, c: bdiag_core.scene.Rgba8) {
+    out.push("#")
+    push_hex_byte(mut out, c.r)
+    push_hex_byte(mut out, c.g)
+    push_hex_byte(mut out, c.b)
+}
+
+priv fn format_codepoint_hex(cp: u32) -> str {
+    let hex: [u8; 16] = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 65, 66, 67, 68, 69, 70]
+    let b = std.bytes.Bytes.with_capacity(8)
+    b.push_str("U+")
+    if cp > 0xFFFF {
+        b.push_byte(hex[((cp >> 20) & 15).to_u64()])
+        b.push_byte(hex[((cp >> 16) & 15).to_u64()])
+    }
+    b.push_byte(hex[((cp >> 12) & 15).to_u64()])
+    b.push_byte(hex[((cp >> 8) & 15).to_u64()])
+    b.push_byte(hex[((cp >> 4) & 15).to_u64()])
+    b.push_byte(hex[(cp & 15).to_u64()])
+    b.to_str() ?? "U+FFFD"
+}
+
+/// Escape XML entities and strip XML 1.0 illegal chars: C0 controls (`< 0x20` except HT/LF/CR) and non-characters `U+FFFE` / `U+FFFF`
+priv fn push_xml_escaped(mut out: str, s: str) {
+    let n = s.len()
+    let buf = std.bytes.Bytes.with_capacity(n)
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b = s.byte(i)
+        if b == 38 { buf.push_str("&amp;"); continue(i + 1) }
+        if b == 60 { buf.push_str("&lt;"); continue(i + 1) }
+        if b == 62 { buf.push_str("&gt;"); continue(i + 1) }
+        if b == 34 { buf.push_str("&quot;"); continue(i + 1) }
+        if b == 39 { buf.push_str("&#39;"); continue(i + 1) }
+        if b < 32 && b != 9 && b != 10 && b != 13 { continue(i + 1) }
+        if b == 0xEF && i + 2 < n && s.byte(i + 1) == 0xBF && (s.byte(i + 2) == 0xBE || s.byte(i + 2) == 0xBF) {
+            continue(i + 3)
+        }
+        buf.push_byte(b)
+        continue(i + 1)
+    }
+    out.push(buf.to_str() ?? "")
+}
+
+priv fn push_path_cmds(mut out: str, cmds: [bdiag_core.scene.PathCmd]) {
+    for i in 0..cmds.len() {
+        if i > 0 { out.push(" ") }
+        match cmds[i] {
+            .MoveTo(x, y) => { out.push("M"); push_num(mut out, x); out.push(" "); push_num(mut out, y) }
+            .LineTo(x, y) => { out.push("L"); push_num(mut out, x); out.push(" "); push_num(mut out, y) }
+            .QuadTo(cx, cy, x, y) => {
+                out.push("Q"); push_num(mut out, cx); out.push(" "); push_num(mut out, cy)
+                out.push(" "); push_num(mut out, x); out.push(" "); push_num(mut out, y)
+            }
+            .CubicTo(c1x, c1y, c2x, c2y, x, y) => {
+                out.push("C"); push_num(mut out, c1x); out.push(" "); push_num(mut out, c1y)
+                out.push(" "); push_num(mut out, c2x); out.push(" "); push_num(mut out, c2y)
+                out.push(" "); push_num(mut out, x); out.push(" "); push_num(mut out, y)
+            }
+            .Close => out.push("Z")
+        }
+    }
+}
+
+priv fn push_paint_attr(mut out: str, attr: str, paint: Option<bdiag_core.scene.Paint>) {
+    match paint {
+        .None => { out.push(" $attr=\"none\"") }
+        .Some(.Solid(c)) => {
+            out.push(" $attr=\"")
+            push_rgba_hex(mut out, c)
+            out.push("\"")
+            if c.a < 255 {
+                out.push(" $attr-opacity=\"")
+                push_num(mut out, c.a.to_f32() / 255.0)
+                out.push("\"")
+            }
+        }
+        .Some(.LinearGradient(id)) => { out.push(" $attr=\"url(#lg$id)\"") }
+        .Some(.RadialGradient(id)) => { out.push(" $attr=\"url(#rg$id)\"") }
+    }
+}
+
+priv fn node_z_index(sc: bdiag_core.scene.Scene, idx: u64) -> i32 {
+    if idx >= sc.nodes.len() { return 0 }
+    match sc.nodes[idx] {
+        .Group(g) => g.z_index
+        _ => 0
+    }
+}
+
+priv fn sort_children_by_z(sc: bdiag_core.scene.Scene, children: [bdiag_core.scene.NodeIdx]) -> Vec<u64> {
+    let order: Vec<u64> = Vec.with_capacity(children.len())
+    let needs_sort = false
+    for i in 0..children.len() {
+        let id = children[i].raw.to_u64()
+        if node_z_index(sc, id) != 0 { needs_sort = true }
+        order.push(id)
+    }
+    if !needs_sort || order.len() <= 1 { return order }
+    for i in 1..order.len() {
+        let key_id = order[i]
+        let key_z = node_z_index(sc, key_id)
+        loop (j: u64 = i) {
+            if j == 0 || node_z_index(sc, order[j - 1]) <= key_z {
+                order[j] = key_id
+                break
+            }
+            order[j] = order[j - 1]
+            continue(j - 1)
+        }
+    }
+    order
+}
+
+priv fn run_start_x(run: bdiag_core.scene.GlyphRunData) -> f32 {
+    match run.anchor {
+        .Start => run.origin_x
+        .Middle => {
+            let tw: f32 = 0.0
+            for i in 0..run.glyphs.len() { tw += run.glyphs[i].x_adv }
+            run.origin_x - tw * 0.5
+        }
+        .End => {
+            let tw: f32 = 0.0
+            for i in 0..run.glyphs.len() { tw += run.glyphs[i].x_adv }
+            run.origin_x - tw
+        }
+    }
+}
+
+priv fn emit_node(mut out: str, sc: bdiag_core.scene.Scene, idx: u64, fonts: bdiag_core.font.FontRegistry, outline_text: bool) fails { bdiag_core.error.EngineError } {
+    if idx >= sc.nodes.len() { return }
+    match sc.nodes[idx] {
+        .Group(g) => {
+            out.push("<g")
+            if g.opacity < 0.999 {
+                out.push(" opacity=\"")
+                push_num(mut out, g.opacity)
+                out.push("\"")
+            }
+            match g.clip {
+                .Some(cid) => out.push(" clip-path=\"url(#cp${cid.raw})\"")
+                .None => {}
+            }
+            let t = g.transform
+            if t.a != 1.0 || t.b != 0.0 || t.c != 0.0 || t.d != 1.0 || t.e != 0.0 || t.f != 0.0 {
+                out.push(" transform=\"matrix(")
+                push_num(mut out, t.a); out.push(" ")
+                push_num(mut out, t.b); out.push(" ")
+                push_num(mut out, t.c); out.push(" ")
+                push_num(mut out, t.d); out.push(" ")
+                push_num(mut out, t.e); out.push(" ")
+                push_num(mut out, t.f); out.push(")\"")
+            }
+            out.push(">\n")
+            let ordered = sort_children_by_z(sc, g.children.view_of())
+            for ci in 0..ordered.len() {
+                emit_node(mut out, sc, ordered[ci], fonts, outline_text)?
+            }
+            out.push("</g>\n")
+        }
+        .Path(p) => {
+            out.push("<path d=\"")
+            push_path_cmds(mut out, p.cmds.view_of())
+            out.push("\"")
+            push_paint_attr(mut out, "fill", p.fill)
+            if p.fill_rule == .EvenOdd { out.push(" fill-rule=\"evenodd\"") }
+            push_paint_attr(mut out, "stroke", p.stroke)
+            if p.stroke is .Some(_) {
+                out.push(" stroke-width=\"")
+                push_num(mut out, p.stroke_style.width)
+                out.push("\"")
+                match p.stroke_style.cap {
+                    .Round => out.push(" stroke-linecap=\"round\"")
+                    .Square => out.push(" stroke-linecap=\"square\"")
+                    .Butt => {}
+                }
+                match p.stroke_style.join {
+                    .Round => out.push(" stroke-linejoin=\"round\"")
+                    .Bevel => out.push(" stroke-linejoin=\"bevel\"")
+                    .Miter => {}
+                }
+                if !p.stroke_style.dash_array.is_empty() {
+                    out.push(" stroke-dasharray=\"")
+                    for di in 0..p.stroke_style.dash_array.len() {
+                        if di > 0 { out.push(" ") }
+                        push_num(mut out, p.stroke_style.dash_array[di])
+                    }
+                    out.push("\"")
+                    if p.stroke_style.dash_offset != 0.0 {
+                        out.push(" stroke-dashoffset=\"")
+                        push_num(mut out, p.stroke_style.dash_offset)
+                        out.push("\"")
+                    }
+                }
+            }
+            out.push("/>\n")
+        }
+        .GlyphRun(run) => {
+            if outline_text {
+                let cmds: Vec<bdiag_core.scene.PathCmd> = []
+                let cx = run_start_x(run)
+                for gi in 0..run.glyphs.len() {
+                    let g = run.glyphs[gi]
+                    if g.codepoint <= 32 || bdiag_core.font.is_zero_width_codepoint(g.codepoint) {
+                        cx += g.x_adv
+                        continue
+                    }
+                    match bdiag_core.font.FontRegistry.find_outline_face(fonts, g.codepoint) {
+                        .Some((fi, gid)) => {
+                            if !bdiag_core.font.SfntFace.emit_outline(fonts.faces[fi], gid, cx + g.x_off, run.origin_y + g.y_off, run.size_pt, mut cmds) {
+                                fail .FontError("failed to extract outline for ${format_codepoint_hex(g.codepoint)}")
+                            }
+                        }
+                        .None => {
+                            fail .FontError("missing glyph outline for ${format_codepoint_hex(g.codepoint)} in --outline-text mode; supply a font with --font / registerFont()")
+                        }
+                    }
+                    cx += g.x_adv
+                }
+                if !cmds.is_empty() {
+                    out.push("<path d=\"")
+                    push_path_cmds(mut out, cmds.view_of())
+                    out.push("\" fill=\"")
+                    push_rgba_hex(mut out, run.fill)
+                    out.push("\"")
+                    if run.fill.a < 255 {
+                        out.push(" fill-opacity=\"")
+                        push_num(mut out, run.fill.a.to_f32() / 255.0)
+                        out.push("\"")
+                    }
+                    out.push(" stroke=\"none\"/>\n")
+                }
+                return
+            }
+
+            out.push("<text x=\"")
+            push_num(mut out, run.origin_x)
+            out.push("\" y=\"")
+            push_num(mut out, run.origin_y)
+            out.push("\" font-family=\"Inter, Pretendard, STIX Two Math, sans-serif\" font-size=\"")
+            push_num(mut out, run.size_pt)
+            out.push("\"")
+            if run.bold { out.push(" font-weight=\"600\"") }
+            if run.italic { out.push(" font-style=\"italic\"") }
+            match run.anchor {
+                .Middle => out.push(" text-anchor=\"middle\"")
+                .End => out.push(" text-anchor=\"end\"")
+                .Start => {}
+            }
+            out.push(" fill=\"")
+            push_rgba_hex(mut out, run.fill)
+            out.push("\"")
+            if run.fill.a < 255 {
+                out.push(" fill-opacity=\"")
+                push_num(mut out, run.fill.a.to_f32() / 255.0)
+                out.push("\"")
+            }
+            out.push(">")
+            push_xml_escaped(mut out, run.text)
+            out.push("</text>\n")
+        }
+    }
+}
+
+priv fn push_spread_attr(mut out: str, sp: bdiag_core.scene.SpreadMethod) {
+    match sp {
+        .Reflect => out.push(" spreadMethod=\"reflect\"")
+        .Repeat => out.push(" spreadMethod=\"repeat\"")
+        .Pad => {}
+    }
+}
+
+pub fn render_svg(sc: bdiag_core.scene.Scene, fonts: bdiag_core.font.FontRegistry, outline_text: bool) -> str fails { bdiag_core.error.EngineError } {
+    let out = ""
+    out.push("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"")
+    push_num(mut out, sc.width)
+    out.push("\" height=\"")
+    push_num(mut out, sc.height)
+    out.push("\" viewBox=\"0 0 ")
+    push_num(mut out, sc.width)
+    out.push(" ")
+    push_num(mut out, sc.height)
+    out.push("\">\n")
+
+    let has_defs = !sc.defs.linear_grads.is_empty() || !sc.defs.radial_grads.is_empty() || !sc.defs.clips.is_empty()
+    if has_defs {
+        out.push("<defs>\n")
+        for i in 0..sc.defs.linear_grads.len() {
+            let lg = sc.defs.linear_grads[i]
+            out.push("<linearGradient id=\"lg$i\" gradientUnits=\"userSpaceOnUse\"")
+            push_spread_attr(mut out, lg.spread)
+            out.push(" x1=\""); push_num(mut out, lg.x0); out.push("\" y1=\""); push_num(mut out, lg.y0)
+            out.push("\" x2=\""); push_num(mut out, lg.x1); out.push("\" y2=\""); push_num(mut out, lg.y1); out.push("\">")
+            for si in 0..lg.stops.len() {
+                let st = lg.stops[si]
+                out.push("<stop offset=\""); push_num(mut out, st.offset); out.push("\" stop-color=\"")
+                push_rgba_hex(mut out, st.color); out.push("\"")
+                if st.color.a < 255 {
+                    out.push(" stop-opacity=\""); push_num(mut out, st.color.a.to_f32() / 255.0); out.push("\"")
+                }
+                out.push("/>")
+            }
+            out.push("</linearGradient>\n")
+        }
+        for i in 0..sc.defs.radial_grads.len() {
+            let rg = sc.defs.radial_grads[i]
+            out.push("<radialGradient id=\"rg$i\" gradientUnits=\"userSpaceOnUse\"")
+            push_spread_attr(mut out, rg.spread)
+            out.push(" cx=\""); push_num(mut out, rg.cx); out.push("\" cy=\""); push_num(mut out, rg.cy)
+            out.push("\" r=\""); push_num(mut out, rg.r); out.push("\">")
+            for si in 0..rg.stops.len() {
+                let st = rg.stops[si]
+                out.push("<stop offset=\""); push_num(mut out, st.offset); out.push("\" stop-color=\"")
+                push_rgba_hex(mut out, st.color); out.push("\"")
+                if st.color.a < 255 {
+                    out.push(" stop-opacity=\""); push_num(mut out, st.color.a.to_f32() / 255.0); out.push("\"")
+                }
+                out.push("/>")
+            }
+            out.push("</radialGradient>\n")
+        }
+        for i in 0..sc.defs.clips.len() {
+            let cp = sc.defs.clips[i]
+            out.push("<clipPath id=\"cp$i\"><path d=\"")
+            push_path_cmds(mut out, cp.cmds.view_of())
+            out.push("\"")
+            if cp.rule == .EvenOdd { out.push(" clip-rule=\"evenodd\"") }
+            out.push("/></clipPath>\n")
+        }
+        out.push("</defs>\n")
+    }
+
+    match sc.background {
+        .Some(bg) => {
+            out.push("<rect width=\"100%\" height=\"100%\" fill=\"")
+            push_rgba_hex(mut out, bg)
+            out.push("\"/>\n")
+        }
+        .None => {}
+    }
+
+    emit_node(mut out, sc, sc.root.raw.to_u64(), fonts, outline_text)?
+    out.push("</svg>\n")
+    out
+}

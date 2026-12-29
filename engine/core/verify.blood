@@ -1,0 +1,208 @@
+namespace bdiag_core.verify
+
+// Geometric Invariant Verifier with bounded work budget (prevents O(N^2) DoS on 5,000-node graphs).
+
+pub const MAX_PAIRWISE_CHECKS: u64 = 2_000_000
+
+@derive(Copy, Eq)
+pub enum ViolationKind {
+    InvalidNumber
+    ViewportOutOfBounds
+    NodeNodeOverlap
+    LabelNodeOverlap
+    LabelLabelOverlap
+    EdgeNodePenetration
+    EdgeEdgeCollinearOverlap
+}
+
+@derive(Copy, Eq)
+pub struct Violation {
+    pub kind: ViolationKind
+    pub primary_idx: u32
+    pub secondary_idx: u32
+}
+
+priv fn rects_overlap(a: bdiag_core.scene.Rect, b: bdiag_core.scene.Rect, eps: f32) -> bool {
+    let ax2 = a.x + a.w
+    let ay2 = a.y + a.h
+    let bx2 = b.x + b.w
+    let by2 = b.y + b.h
+    (a.x + eps) < bx2 && (b.x + eps) < ax2 && (a.y + eps) < by2 && (b.y + eps) < ay2
+}
+
+priv fn is_ancestor(meta: [bdiag_core.scene.SemanticMeta], anc: u32, child: u32) -> bool {
+    loop (cur: u32 = child, steps: u32 = 0) {
+        if steps >= bdiag_core.error.MAX_NESTING_DEPTH { return false }
+        let idx = cur.to_u64()
+        if idx >= meta.len() { return false }
+        match meta[idx].parent_cluster {
+            .None => return false
+            .Some(p) => {
+                if p == anc { return true }
+                continue(p, steps + 1)
+            }
+        }
+    }
+}
+
+priv fn seg_penetrates_rect(s: bdiag_core.scene.EdgeSeg, r: bdiag_core.scene.Rect, eps: f32) -> bool {
+    let xmin = r.x + eps
+    let ymin = r.y + eps
+    let xmax = r.x + r.w - eps
+    let ymax = r.y + r.h - eps
+    if xmin >= xmax || ymin >= ymax { return false }
+
+    let dx = s.x1 - s.x0
+    let dy = s.y1 - s.y0
+    let t0: f32 = 0.0
+    let t1: f32 = 1.0
+    let ps = [-dx, dx, -dy, dy]
+    let qs = [s.x0 - xmin, xmax - s.x0, s.y0 - ymin, ymax - s.y0]
+
+    for i in 0..4u64 {
+        let p = ps[i]
+        let q = qs[i]
+        if bdiag_core.math_det.abs_f32(p) < 1e-6 {
+            if q < 0.0 { return false }
+        } else {
+            let t = q / p
+            if p < 0.0 {
+                if t > t1 { return false }
+                if t > t0 { t0 = t }
+            } else {
+                if t < t0 { return false }
+                if t < t1 { t1 = t }
+            }
+        }
+    }
+    t0 < t1
+}
+
+priv fn orthogonal_collinear_overlap(a: bdiag_core.scene.EdgeSeg, b: bdiag_core.scene.EdgeSeg, eps: f32) -> bool {
+    let a_horiz = bdiag_core.math_det.abs_f32(a.y0 - a.y1) <= eps
+    let b_horiz = bdiag_core.math_det.abs_f32(b.y0 - b.y1) <= eps
+    if a_horiz && b_horiz && bdiag_core.math_det.abs_f32(a.y0 - b.y0) <= eps {
+        let a_lo = bdiag_core.math_det.min_f32(a.x0, a.x1)
+        let a_hi = bdiag_core.math_det.max_f32(a.x0, a.x1)
+        let b_lo = bdiag_core.math_det.min_f32(b.x0, b.x1)
+        let b_hi = bdiag_core.math_det.max_f32(b.x0, b.x1)
+        return (bdiag_core.math_det.max_f32(a_lo, b_lo) + eps) < bdiag_core.math_det.min_f32(a_hi, b_hi)
+    }
+    let a_vert = bdiag_core.math_det.abs_f32(a.x0 - a.x1) <= eps
+    let b_vert = bdiag_core.math_det.abs_f32(b.x0 - b.x1) <= eps
+    if a_vert && b_vert && bdiag_core.math_det.abs_f32(a.x0 - b.x0) <= eps {
+        let a_lo = bdiag_core.math_det.min_f32(a.y0, a.y1)
+        let a_hi = bdiag_core.math_det.max_f32(a.y0, a.y1)
+        let b_lo = bdiag_core.math_det.min_f32(b.y0, b.y1)
+        let b_hi = bdiag_core.math_det.max_f32(b.y0, b.y1)
+        return (bdiag_core.math_det.max_f32(a_lo, b_lo) + eps) < bdiag_core.math_det.min_f32(a_hi, b_hi)
+    }
+    false
+}
+
+pub fn verify_scene_invariants(scene: bdiag_core.scene.Scene) -> Vec<Violation> {
+    let out: Vec<Violation> = []
+    let eps: f32 = 0.01
+
+    if !bdiag_core.math_det.is_finite_f32(scene.width) || !bdiag_core.math_det.is_finite_f32(scene.height) || scene.width <= 0.0 || scene.height <= 0.0 {
+        out.push(Violation { kind: .InvalidNumber, primary_idx: 0, secondary_idx: 0 })
+        return out
+    }
+
+    let meta = scene.meta.view_of()
+    let n = meta.len()
+
+    for i in 0..n {
+        let m = meta[i]
+        let r = m.world_bbox
+        let iu = i.to_u32()
+        if !bdiag_core.math_det.is_finite_f32(r.x) || !bdiag_core.math_det.is_finite_f32(r.y) || !bdiag_core.math_det.is_finite_f32(r.w) || !bdiag_core.math_det.is_finite_f32(r.h) || r.w < 0.0 || r.h < 0.0 {
+            out.push(Violation { kind: .InvalidNumber, primary_idx: iu, secondary_idx: iu })
+        } else if r.x < -eps || r.y < -eps || (r.x + r.w) > (scene.width + eps) || (r.y + r.h) > (scene.height + eps) {
+            out.push(Violation { kind: .ViewportOutOfBounds, primary_idx: iu, secondary_idx: iu })
+        }
+    }
+
+    let checks: u64 = 0
+    for i in 0..n {
+        if checks >= MAX_PAIRWISE_CHECKS { break }
+        let mi = meta[i]
+        let iu = i.to_u32()
+        for j in (i + 1)..n {
+            checks += 1
+            if checks >= MAX_PAIRWISE_CHECKS { break }
+            let mj = meta[j]
+            let ju = j.to_u32()
+            let i_node = mi.role == .Node || mi.role == .Cluster
+            let j_node = mj.role == .Node || mj.role == .Cluster
+
+            if i_node && j_node {
+                if !is_ancestor(meta, iu, ju) && !is_ancestor(meta, ju, iu) {
+                    if rects_overlap(mi.world_bbox, mj.world_bbox, eps) {
+                        out.push(Violation { kind: .NodeNodeOverlap, primary_idx: iu, secondary_idx: ju })
+                    }
+                }
+            } else if (mi.role == .Label && mj.role == .Node) || (mi.role == .Node && mj.role == .Label) {
+                if rects_overlap(mi.world_bbox, mj.world_bbox, eps) {
+                    out.push(Violation { kind: .LabelNodeOverlap, primary_idx: iu, secondary_idx: ju })
+                }
+            } else if mi.role == .Label && mj.role == .Label {
+                if rects_overlap(mi.world_bbox, mj.world_bbox, eps) {
+                    out.push(Violation { kind: .LabelLabelOverlap, primary_idx: iu, secondary_idx: ju })
+                }
+            }
+        }
+    }
+
+    for i in 0..n {
+        if checks >= MAX_PAIRWISE_CHECKS { break }
+        let mi = meta[i]
+        if mi.role != .Edge { continue }
+        let iu = i.to_u32()
+        let segs_i = mi.edge_segs.view_of()
+
+        for j in 0..n {
+            checks += 1
+            if checks >= MAX_PAIRWISE_CHECKS { break }
+            let mj = meta[j]
+            if mj.role != .Node { continue }
+            let ju = j.to_u32()
+            let is_src = match mi.edge_src_meta { .Some(s) => s == ju, .None => false }
+            let is_dst = match mi.edge_dst_meta { .Some(d) => d == ju, .None => false }
+            if is_src || is_dst { continue }
+            if !rects_overlap(mi.world_bbox, mj.world_bbox, -2.0) { continue }
+
+            let hit = for k in 0..segs_i.len() {
+                if seg_penetrates_rect(segs_i[k], mj.world_bbox, eps) {
+                    break true
+                }
+            } else { false }
+            if hit {
+                out.push(Violation { kind: .EdgeNodePenetration, primary_idx: iu, secondary_idx: ju })
+            }
+        }
+
+        for j in (i + 1)..n {
+            checks += 1
+            if checks >= MAX_PAIRWISE_CHECKS { break }
+            let mj = meta[j]
+            if mj.role != .Edge { continue }
+            if !rects_overlap(mi.world_bbox, mj.world_bbox, -2.0) { continue }
+            let ju = j.to_u32()
+            let segs_j = mj.edge_segs.view_of()
+            let hit = for a in 0..segs_i.len() {
+                let inner = for b in 0..segs_j.len() {
+                    if orthogonal_collinear_overlap(segs_i[a], segs_j[b], eps) {
+                        break true
+                    }
+                } else { false }
+                if inner { break true }
+            } else { false }
+            if hit {
+                out.push(Violation { kind: .EdgeEdgeCollinearOverlap, primary_idx: iu, secondary_idx: ju })
+            }
+        }
+    }
+
+    out
+}

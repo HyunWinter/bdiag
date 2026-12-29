@@ -1,0 +1,53 @@
+{
+  "name": "@bdiag/wasm",
+  "version": "0.1.0",
+  "description": "Zero-import WebAssembly renderer for Mermaid diagrams and LaTeX math",
+  "author": "HyunWinter",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/HyunWinter/bdiag.git",
+    "directory": "packages/bdiag-wasm"
+  },
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/index.mjs",
+  "types": "./dist/index.d.ts",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.mjs"
+    },
+    "./vite": {
+      "types": "./dist/vite-plugin.d.ts",
+      "import": "./dist/vite-plugin.mjs"
+    },
+    "./bdiag.wasm": "./dist/bdiag.wasm"
+  },
+  "files": [
+    "dist/",
+    "licenses/",
+    "LICENSE",
+    "THIRD-PARTY-NOTICES.md"
+  ],
+  "scripts": {
+    "test": "node --test test/wasm.test.mjs"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "keywords": [
+    "mermaid",
+    "diagram",
+    "latex",
+    "math",
+    "svg",
+    "png",
+    "pdf",
+    "wasm",
+    "webassembly",
+    "blood",
+    "kroki",
+    "vite-plugin"
+  ]
+}

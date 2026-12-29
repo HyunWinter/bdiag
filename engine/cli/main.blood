@@ -1,0 +1,388 @@
+namespace bdiag_cli
+
+pub const VERSION: str = "0.1.0"
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bdiag $VERSION — Zero-dependency Blood Diagram & Math Engine")
+    std.sys.Stdio.eprintln("usage: bdiag [INPUT|-] [-o|--output OUTPUT|-] [--from auto|mermaid|tex] [-f|--format svg|png|pdf|ansi]")
+    std.sys.Stdio.eprintln("             [--scale 1..4] [--outline-text] [--font FILE.ttf|otf|woff|woff2]... [--bdmt FILE.bin]...")
+    std.sys.Stdio.eprintln("             [--verify-geometry] [--markdown] [--batch DIR --out-dir DIR] [--json]")
+    std.sys.Stdio.eprintln("             [-V|--version] [--list-diagrams] [-h|--help]")
+}
+
+priv fn render_markdown_fences(md: str, fonts: bdiag_core.font.FontRegistry, outline_text: bool, verify_geometry: bool) -> (str, u32) fails { bdiag_core.error.EngineError } {
+    let lines = md.lines()
+    let out = ""
+    let rendered_count: u32 = 0
+    let in_fence = false
+    let fence_close = "```"
+    let fence_open_line = ""
+    let fence_dsl: bdiag_core.dsl_mermaid.DslKind = .Auto
+    let buf = ""
+
+    for i in 0..lines.len() {
+        let ln = lines[i]
+        let trimmed = ln.trim()
+        if !in_fence {
+            if trimmed == "```mermaid" {
+                in_fence = true; fence_close = "```"; fence_open_line = ln.clone(); fence_dsl = .Mermaid; buf = ""; continue
+            } else if trimmed == "~~~mermaid" {
+                in_fence = true; fence_close = "~~~"; fence_open_line = ln.clone(); fence_dsl = .Mermaid; buf = ""; continue
+            } else if trimmed == "```tex" || trimmed == "```math" || trimmed == "```latex" {
+                in_fence = true; fence_close = "```"; fence_open_line = ln.clone(); fence_dsl = .Tex; buf = ""; continue
+            } else if trimmed == "~~~tex" || trimmed == "~~~math" || trimmed == "~~~latex" {
+                in_fence = true; fence_close = "~~~"; fence_open_line = ln.clone(); fence_dsl = .Tex; buf = ""; continue
+            }
+            out.push(ln)
+            out.push("\n")
+        } else {
+            if trimmed == fence_close {
+                in_fence = false
+                let opts = bdiag_core.RenderOptions {
+                    dsl: fence_dsl,
+                    format: .Svg,
+                    scale: 1.0,
+                    outline_text,
+                    verify_geometry,
+                }
+                let res = bdiag_core.render(buf, opts, fonts)?
+                let svg = try { std.text.from_utf8(res.bytes)? } catch { std.Malformed { .. } => fail .EncodeError("invalid UTF-8 SVG") }
+                out.push("\n")
+                out.push(svg)
+                out.push("\n")
+                rendered_count += 1
+            } else {
+                buf.push(ln)
+                buf.push("\n")
+            }
+        }
+    }
+    // Preserve unclosed code fence content instead of silently dropping it
+    if in_fence {
+        out.push(fence_open_line)
+        out.push("\n")
+        out.push(buf)
+    }
+    (out, rendered_count)
+}
+
+priv fn fmt_ext(fmt: bdiag_core.OutputFormat) -> str {
+    match fmt {
+        .Svg => "svg"
+        .Png => "png"
+        .Pdf => "pdf"
+        .Ansi => "ansi"
+    }
+}
+
+priv fn stem_of(name: str) -> str {
+    let last_dot: Option<u64> = .None
+    for i in 0..name.len() {
+        if name.byte(i) == 46 { last_dot = .Some(i) }
+    }
+    match last_dot {
+        .Some(pos) if pos > 0 => {
+            let b = std.bytes.Bytes.with_capacity(pos)
+            for i in 0..pos { b.push_byte(name.byte(i)) }
+            b.to_str() ?? name
+        }
+        _ => name.clone()
+    }
+}
+
+priv fn read_input_bounded(path: str) -> Result<str, (u8, str)> needs { std.sys.Fs, std.sys.Stdio } {
+    let max_b = bdiag_core.error.MAX_INPUT_BYTES
+    let raw_bytes: std.bytes.Bytes = if path == "-" {
+        match try std.sys.Stdio.read_all_bytes(max_b + 1) {
+            .Ok(b) => b
+            .Err(_) => return .Err((3, "limit exceeded: stdin input exceeds MAX_INPUT_BYTES (2 MiB) or read error"))
+        }
+    } else {
+        match try std.sys.Fs.read_regular_bounded(path, max_b + 1) {
+            .Ok(b) => b
+            .Err(e) => {
+                // Distinguish oversized file vs missing/unreadable file
+                match try std.sys.Fs.lstat(path) {
+                    .Ok(st) if st.len > max_b => return .Err((3, "limit exceeded: input exceeds MAX_INPUT_BYTES (2 MiB)"))
+                    _ => return .Err((1, "io error: cannot read input '$path' (${e.path})"))
+                }
+            }
+        }
+    }
+    if raw_bytes.len() > max_b {
+        return .Err((3, "limit exceeded: input exceeds MAX_INPUT_BYTES (2 MiB)"))
+    }
+    match try raw_bytes.to_str() {
+        .Ok(s) => .Ok(s)
+        .Err(_) => .Err((2, "parse error: input '$path' is not valid UTF-8"))
+    }
+}
+
+priv fn write_stdout_safe(bytes: [u8]) -> u8 needs { std.sys.Stdio } {
+    match try std.sys.Stdio.write_out(bytes) {
+        .Ok(_) => 0
+        .Err(_) => {
+            std.sys.Stdio.eprintln("io error: failed writing to stdout")
+            1
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let input_path = "-"
+        let output_path = "-"
+        let batch_dir = ""
+        let out_dir = ""
+        let dsl: bdiag_core.dsl_mermaid.DslKind = .Auto
+        let fmt: bdiag_core.OutputFormat = .Svg
+        let scale: f32 = 2.0
+        let outline_text = false
+        let verify_geometry = false
+        let markdown_mode = false
+        let json_meta = false
+        let font_paths: Vec<str> = []
+        let bdmt_paths: Vec<str> = []
+
+        loop (idx: u64 = 0) {
+            if idx >= args.len() { break }
+            let a = args[idx].clone()
+            if a == "-h" || a == "--help" {
+                print_usage()
+                return 0
+            } else if a == "-V" || a == "--version" {
+                return write_stdout_safe(std.bytes.of_str("bdiag $VERSION\n").view_of())
+            } else if a == "--list-diagrams" {
+                return write_stdout_safe(std.bytes.of_str("mermaid: flowchart, sequence, state, class, er, gantt, pie\ntex: LaTeX math\n").view_of())
+            } else if a == "-o" || a == "--output" {
+                if idx + 1 >= args.len() { std.sys.Stdio.eprintln("missing value for $a"); print_usage(); return 2 }
+                output_path = args[idx + 1].clone()
+                continue(idx + 2)
+            } else if a == "--batch" {
+                if idx + 1 >= args.len() { std.sys.Stdio.eprintln("missing value for --batch"); print_usage(); return 2 }
+                batch_dir = args[idx + 1].clone()
+                continue(idx + 2)
+            } else if a == "--out-dir" {
+                if idx + 1 >= args.len() { std.sys.Stdio.eprintln("missing value for --out-dir"); print_usage(); return 2 }
+                out_dir = args[idx + 1].clone()
+                continue(idx + 2)
+            } else if a == "--from" {
+                if idx + 1 >= args.len() { std.sys.Stdio.eprintln("missing value for --from"); print_usage(); return 2 }
+                let v = args[idx + 1].clone()
+                if v == "auto" { dsl = .Auto }
+                else if v == "mermaid" { dsl = .Mermaid }
+                else if v == "tex" { dsl = .Tex }
+                else { std.sys.Stdio.eprintln("unknown --from: $v"); return 2 }
+                continue(idx + 2)
+            } else if a == "--format" || a == "-f" {
+                if idx + 1 >= args.len() { std.sys.Stdio.eprintln("missing value for $a"); print_usage(); return 2 }
+                let v = args[idx + 1].clone()
+                if v == "svg" { fmt = .Svg }
+                else if v == "png" { fmt = .Png }
+                else if v == "pdf" { fmt = .Pdf }
+                else if v == "ansi" { fmt = .Ansi }
+                else { std.sys.Stdio.eprintln("unknown --format: $v"); return 2 }
+                continue(idx + 2)
+            } else if a == "--scale" {
+                if idx + 1 >= args.len() { std.sys.Stdio.eprintln("missing value for --scale"); print_usage(); return 2 }
+                let raw_sc = args[idx + 1]
+                let parsed = match try std.num.parse_f64(raw_sc) {
+                    .Ok(v) => v.to_f32()
+                    .Err(_) => {
+                        std.sys.Stdio.eprintln("invalid --scale '$raw_sc': expected a number between 1.0 and 4.0")
+                        return 2
+                    }
+                }
+                if !bdiag_core.math_det.is_finite_f32(parsed) || parsed < 1.0 || parsed > 4.0 {
+                    std.sys.Stdio.eprintln("invalid --scale '$raw_sc': must be between 1.0 and 4.0")
+                    return 2
+                }
+                scale = parsed
+                continue(idx + 2)
+            } else if a == "--outline-text" {
+                outline_text = true
+                continue(idx + 1)
+            } else if a == "--verify-geometry" {
+                verify_geometry = true
+                continue(idx + 1)
+            } else if a == "--markdown" {
+                markdown_mode = true
+                continue(idx + 1)
+            } else if a == "--json" {
+                json_meta = true
+                continue(idx + 1)
+            } else if a == "--font" {
+                if idx + 1 >= args.len() { std.sys.Stdio.eprintln("missing value for --font"); print_usage(); return 2 }
+                font_paths.push(args[idx + 1].clone())
+                continue(idx + 2)
+            } else if a == "--bdmt" {
+                if idx + 1 >= args.len() { std.sys.Stdio.eprintln("missing value for --bdmt"); print_usage(); return 2 }
+                bdmt_paths.push(args[idx + 1].clone())
+                continue(idx + 2)
+            } else if !a.starts_with("-") || a == "-" {
+                input_path = a
+                continue(idx + 1)
+            } else {
+                std.sys.Stdio.eprintln("unknown flag: $a")
+                print_usage()
+                return 2
+            }
+        }
+
+        let fonts = bdiag_core.font.FontRegistry.with_builtin()
+        for fi in 0..font_paths.len() {
+            let fp = font_paths[fi]
+            let fbytes = match try std.sys.Fs.read_regular_bounded(fp, bdiag_core.font.MAX_FONT_UNPACKED_BYTES) {
+                .Ok(b) => b
+                .Err(_) => {
+                    std.sys.Stdio.eprintln("io error: cannot read font file '$fp'")
+                    return 1
+                }
+            }
+            match try bdiag_core.font.FontRegistry.register_font(mut fonts, fp, fbytes.view_of()) {
+                .Ok(_) => {}
+                .Err(e) => {
+                    std.sys.Stdio.eprintln(bdiag_core.error.EngineError.message(e))
+                    return bdiag_core.error.EngineError.exit_code(e)
+                }
+            }
+        }
+        for bi in 0..bdmt_paths.len() {
+            let bp = bdmt_paths[bi]
+            let bbytes = match try std.sys.Fs.read_regular_bounded(bp, bdiag_core.font.MAX_FONT_UNPACKED_BYTES) {
+                .Ok(b) => b
+                .Err(_) => {
+                    std.sys.Stdio.eprintln("io error: cannot read BDMT file '$bp'")
+                    return 1
+                }
+            }
+            match try bdiag_core.font.FontRegistry.register_bdmt(mut fonts, bbytes.view_of()) {
+                .Ok(_) => {}
+                .Err(e) => {
+                    std.sys.Stdio.eprintln(bdiag_core.error.EngineError.message(e))
+                    return bdiag_core.error.EngineError.exit_code(e)
+                }
+            }
+        }
+
+        // Mode 1: Batch directory rendering
+        if !batch_dir.is_empty() {
+            let target_dir = if out_dir.is_empty() { batch_dir.clone() } else { out_dir.clone() }
+            match try std.sys.Fs.make_dir_all(target_dir) {
+                .Ok(_) => {}
+                .Err(_) => {
+                    std.sys.Stdio.eprintln("io error: cannot create output directory '$target_dir'")
+                    return 1
+                }
+            }
+            let entries = match try std.sys.Fs.list(batch_dir) {
+                .Ok(v) => v
+                .Err(_) => {
+                    std.sys.Stdio.eprintln("io error: cannot list batch directory '$batch_dir'")
+                    return 1
+                }
+            }
+            let ext = fmt_ext(fmt)
+            let ok_count: u32 = 0
+            for ei in 0..entries.len() {
+                let name = entries[ei].name.clone()
+                if !(name.ends_with(".mmd") || name.ends_with(".mermaid") || name.ends_with(".tex")) { continue }
+                let full_in = std.path.join(batch_dir, name)
+                let src = match read_input_bounded(full_in) {
+                    .Ok(s) => s
+                    .Err((code, msg)) => { std.sys.Stdio.eprintln(msg); return code }
+                }
+                let file_dsl = if name.ends_with(".tex") { bdiag_core.dsl_mermaid.DslKind.Tex } else { dsl }
+                let opts = bdiag_core.RenderOptions { dsl: file_dsl, format: fmt, scale, outline_text, verify_geometry }
+                match try bdiag_core.render(src, opts, fonts) {
+                    .Ok(res) => {
+                        let out_name = "${stem_of(name)}.$ext"
+                        let full_out = std.path.join(target_dir, out_name)
+                        match try std.sys.Fs.write(full_out, res.bytes) {
+                            .Ok(_) => ok_count += 1
+                            .Err(_) => {
+                                std.sys.Stdio.eprintln("io error: cannot write '$full_out'")
+                                return 1
+                            }
+                        }
+                    }
+                    .Err(e) => {
+                        std.sys.Stdio.eprintln("failed $name: ${bdiag_core.error.EngineError.message(e)}")
+                        return bdiag_core.error.EngineError.exit_code(e)
+                    }
+                }
+            }
+            if json_meta {
+                return write_stdout_safe(std.bytes.of_str("{\"batch_rendered\":$ok_count,\"format\":\"$ext\"}\n").view_of())
+            }
+            return 0
+        }
+
+        let src = match read_input_bounded(input_path) {
+            .Ok(s) => s
+            .Err((code, msg)) => {
+                std.sys.Stdio.eprintln(msg)
+                return code
+            }
+        }
+
+        // Mode 2: Markdown fenced code block inline SVG transformation
+        if markdown_mode {
+            match try render_markdown_fences(src, fonts, outline_text, verify_geometry) {
+                .Ok((out_md, cnt)) => {
+                    if output_path == "-" {
+                        return write_stdout_safe(std.bytes.of_str(out_md).view_of())
+                    } else {
+                        match try std.sys.write_text(output_path, out_md) {
+                            .Ok(_) => {}
+                            .Err(_) => {
+                                std.sys.Stdio.eprintln("io error: cannot write '$output_path'")
+                                return 1
+                            }
+                        }
+                        if json_meta {
+                            return write_stdout_safe(std.bytes.of_str("{\"markdown_diagrams\":$cnt}\n").view_of())
+                        }
+                    }
+                    return 0
+                }
+                .Err(e) => {
+                    std.sys.Stdio.eprintln(bdiag_core.error.EngineError.message(e))
+                    return bdiag_core.error.EngineError.exit_code(e)
+                }
+            }
+        }
+
+        // Mode 3: Single diagram render
+        let opts = bdiag_core.RenderOptions { dsl, format: fmt, scale, outline_text, verify_geometry }
+        let res = match try bdiag_core.render(src, opts, fonts) {
+            .Ok(v) => v
+            .Err(e) => {
+                std.sys.Stdio.eprintln(bdiag_core.error.EngineError.message(e))
+                return bdiag_core.error.EngineError.exit_code(e)
+            }
+        }
+
+        if output_path == "-" {
+            return write_stdout_safe(res.bytes.view_of())
+        } else {
+            let byte_len = res.bytes.len()
+            match try std.sys.Fs.write(output_path, res.bytes) {
+                .Ok(_) => {}
+                .Err(_) => {
+                    std.sys.Stdio.eprintln("io error: cannot write '$output_path'")
+                    return 1
+                }
+            }
+            if json_meta {
+                let w_s = ""
+                let h_s = ""
+                std.text.push_f32_shortest(mut w_s, res.width)
+                std.text.push_f32_shortest(mut h_s, res.height)
+                return write_stdout_safe(std.bytes.of_str("{\"width\":$w_s,\"height\":$h_s,\"bytes\":$byte_len,\"violations\":${res.violation_count}}\n").view_of())
+            }
+        }
+        0
+    }
+}

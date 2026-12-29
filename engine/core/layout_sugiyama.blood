@@ -1,0 +1,1739 @@
+﻿namespace bdiag_core.layout_sugiyama
+
+// ELK-Layered-inspired Sugiyama Layout Engine with:
+//   1. Iterative DFS Cycle Removal
+//   2. Kahn Topological Longest-Path Layer Assignment
+//   3. Long-Edge Dummy Node Splitting (capped at MAX_DUMMY_NODES = 50,000)
+//   4. Barycenter Crossing Minimization with O(N log N) Merge Sort + Subgraph Clustering Bias
+//   5. Exact Polygon Port Intersection (Diamond/Hexagon/Circle/Cylinder) + Compound Subgraph BBoxes
+//   6. Per-Channel Lane Track Routing + 2D Collision-Free Label Placement + Dynamic Viewport Expansion
+
+@derive(Copy)
+priv struct LayoutNode {
+    is_dummy: bool
+    real_idx: u64
+    width: f32
+    height: f32
+    x: f32
+    y: f32
+    layer: u32
+    order: u32
+}
+
+priv fn measure_nodes(mut g: bdiag_core.graph_ir.Graph, fonts: bdiag_core.font.FontRegistry) {
+    let font_pt: f32 = 13.0
+    let pad_x: f32 = 18.0
+    let pad_y: f32 = 12.0
+    for i in 0..g.nodes.len() {
+        let shape = g.nodes[i].shape
+        if shape == .StartDot || shape == .EndDot {
+            g.nodes[i].width = 24.0
+            g.nodes[i].height = 24.0
+            continue
+        }
+        if shape == .ForkBar {
+            g.nodes[i].width = 96.0
+            g.nodes[i].height = 8.0
+            continue
+        }
+        let is_bold_hdr = shape == .ClassBox || shape == .ErTable
+        let wrap = bdiag_core.font.FontRegistry.measure_wrap(fonts, font_pt, g.nodes[i].label, 220.0, is_bold_hdr)
+        let w = bdiag_core.math_det.max_f32(wrap.total_width + pad_x * 2.0, 68.0)
+        let h = bdiag_core.math_det.max_f32(wrap.total_height + pad_y * 2.0, 38.0)
+
+        if !g.nodes[i].stereotype.is_empty() {
+            let sm = bdiag_core.font.FontRegistry.measure_line(fonts, 10.5, g.nodes[i].stereotype, false)
+            if sm.width + pad_x * 2.0 > w { w = sm.width + pad_x * 2.0 }
+            h += 15.0
+        }
+
+        if g.nodes[i].extra_lines.len() > 0 {
+            let extra_h: f32 = 12.0
+            for j in 0..g.nodes[i].extra_lines.len() {
+                let lm = bdiag_core.font.FontRegistry.measure_line(fonts, 11.5, g.nodes[i].extra_lines[j], false)
+                if lm.width + pad_x * 2.0 > w {
+                    w = lm.width + pad_x * 2.0
+                }
+                extra_h += 16.0
+            }
+            h += extra_h
+        }
+
+        if g.nodes[i].method_lines.len() > 0 {
+            let meth_h: f32 = 12.0
+            for j in 0..g.nodes[i].method_lines.len() {
+                let lm = bdiag_core.font.FontRegistry.measure_line(fonts, 11.5, g.nodes[i].method_lines[j], false)
+                if lm.width + pad_x * 2.0 > w {
+                    w = lm.width + pad_x * 2.0
+                }
+                meth_h += 16.0
+            }
+            h += meth_h
+        }
+
+        if shape == .Diamond {
+            w = bdiag_core.math_det.max_f32(w * 1.42, 90.0)
+            h = bdiag_core.math_det.max_f32(h * 1.52, 62.0)
+        } else if shape == .Hexagon || shape == .Parallelogram || shape == .ParallelogramAlt || shape == .Trapezoid || shape == .Asymmetric {
+            w += 26.0
+        } else if shape == .Cylinder {
+            h += 16.0
+        } else if shape == .Circle || shape == .DoubleCircle {
+            let d = bdiag_core.math_det.max_f32(w, h) + 12.0
+            w = d
+            h = d
+        }
+        g.nodes[i].width = bdiag_core.math_det.snap_pt(w)
+        g.nodes[i].height = bdiag_core.math_det.snap_pt(h)
+    }
+}
+
+/// Stage 1: Iterative DFS cycle removal
+priv fn remove_cycles(mut g: bdiag_core.graph_ir.Graph) {
+    let n = g.nodes.len()
+    if n == 0 { return }
+    let state: Vec<u8> = Vec.filled(n, 0)
+    let adj: Vec<Vec<u64>> = Vec.with_capacity(n)
+    for _ in 0..n { adj.push([]) }
+    for ei in 0..g.edges.len() {
+        let s = g.edges[ei].src.to_u64()
+        let d = g.edges[ei].dst.to_u64()
+        if s != d && s < n && d < n { adj[s].push(ei) }
+    }
+
+    let stack_node: Vec<u64> = []
+    let stack_pos: Vec<u64> = []
+    for start in 0..n {
+        if state[start] != 0 { continue }
+        state[start] = 1
+        stack_node.push(start)
+        stack_pos.push(0)
+        loop {
+            if stack_node.is_empty() { break }
+            let top = stack_node.len() - 1
+            let u = stack_node[top]
+            let p = stack_pos[top]
+            if p < adj[u].len() {
+                stack_pos[top] = p + 1
+                let ei = adj[u][p]
+                let v = g.edges[ei].dst.to_u64()
+                if state[v] == 1 {
+                    let old_s = g.edges[ei].src
+                    g.edges[ei].src = g.edges[ei].dst
+                    g.edges[ei].dst = old_s
+                    g.edges[ei].reversed = true
+                } else if state[v] == 0 {
+                    state[v] = 1
+                    stack_node.push(v)
+                    stack_pos.push(0)
+                }
+            } else {
+                state[u] = 2
+                let _ = stack_node.pop() catch { std.NotFound { .. } => 0 }
+                let _ = stack_pos.pop() catch { std.NotFound { .. } => 0 }
+            }
+            continue
+        }
+    }
+}
+
+/// Stage 2: Kahn topological longest-path layer assignment
+priv fn assign_layers(mut g: bdiag_core.graph_ir.Graph) -> u32 {
+    let n = g.nodes.len()
+    if n == 0 { return 0 }
+    let indeg: Vec<u32> = Vec.filled(n, 0)
+    let adj: Vec<Vec<u64>> = Vec.with_capacity(n)
+    for _ in 0..n { adj.push([]) }
+    for ei in 0..g.edges.len() {
+        let s = g.edges[ei].src.to_u64()
+        let d = g.edges[ei].dst.to_u64()
+        if s != d && s < n && d < n {
+            adj[s].push(d)
+            indeg[d] += 1
+        }
+    }
+
+    let q: Vec<u64> = []
+    for i in 0..n {
+        if indeg[i] == 0 { q.push(i) }
+    }
+    let max_layer: u32 = 0
+    loop (h: u64 = 0) {
+        if h >= q.len() { break }
+        let u = q[h]
+        let lu = g.nodes[u].layer
+        for k in 0..adj[u].len() {
+            let v = adj[u][k]
+            if lu + 1 > g.nodes[v].layer {
+                g.nodes[v].layer = lu + 1
+                if lu + 1 > max_layer { max_layer = lu + 1 }
+            }
+            if indeg[v] > 0 { indeg[v] -= 1 }
+            if indeg[v] == 0 { q.push(v) }
+        }
+        continue(h + 1)
+    }
+    max_layer + 1
+}
+
+/// Stage 3: Split long edges (layer span >= 2) into virtual dummy corridors (capped at MAX_DUMMY_NODES)
+priv fn build_layout_graph(g: bdiag_core.graph_ir.Graph) -> (Vec<LayoutNode>, Vec<Vec<u64>>, Vec<Vec<u64>>, Vec<Vec<u64>>) {
+    let real_n = g.nodes.len()
+    let lnodes: Vec<LayoutNode> = Vec.with_capacity(real_n)
+    for i in 0..real_n {
+        lnodes.push(LayoutNode {
+            is_dummy: false,
+            real_idx: i,
+            width: g.nodes[i].width,
+            height: g.nodes[i].height,
+            x: 0.0,
+            y: 0.0,
+            layer: g.nodes[i].layer,
+            order: 0,
+        })
+    }
+
+    let chains: Vec<Vec<u64>> = Vec.with_capacity(g.edges.len())
+    let dummy_count: u64 = 0
+    for ei in 0..g.edges.len() {
+        let s = g.edges[ei].src.to_u64()
+        let d = g.edges[ei].dst.to_u64()
+        let chain: Vec<u64> = []
+        if s >= real_n || d >= real_n || s == d {
+            chains.push(move chain)
+            continue
+        }
+        let ls = g.nodes[s].layer
+        let ld = g.nodes[d].layer
+        chain.push(s)
+        if ld > ls + 1 {
+            let span = (ld - ls - 1).to_u64()
+            if dummy_count + span <= bdiag_core.error.MAX_DUMMY_NODES {
+                for step in 1..=(ld - ls - 1) {
+                    let did = lnodes.len()
+                    lnodes.push(LayoutNode {
+                        is_dummy: true,
+                        real_idx: 0,
+                        width: 12.0,
+                        height: 12.0,
+                        x: 0.0,
+                        y: 0.0,
+                        layer: ls + step,
+                        order: 0,
+                    })
+                    chain.push(did)
+                    dummy_count += 1
+                }
+            }
+        }
+        chain.push(d)
+        chains.push(move chain)
+    }
+
+    let total_n = lnodes.len()
+    let preds: Vec<Vec<u64>> = Vec.with_capacity(total_n)
+    let succs: Vec<Vec<u64>> = Vec.with_capacity(total_n)
+    for _ in 0..total_n { preds.push([]); succs.push([]) }
+
+    for ci in 0..chains.len() {
+        let ch = chains[ci].view_of()
+        if ch.len() >= 2 {
+            for k in 0..(ch.len() - 1) {
+                let u = ch[k]
+                let v = ch[k + 1]
+                succs[u].push(v)
+                preds[v].push(u)
+            }
+        }
+    }
+
+    (lnodes, chains, preds, succs)
+}
+
+/// Stable O(N log N) bottom-up merge sort of `(nodes, keys)` by ascending `key`
+priv fn merge_sort_layer(mut row: Vec<u64>, mut keys: Vec<f32>) {
+    let n = row.len()
+    if n <= 1 { return }
+    let tmp_r: Vec<u64> = Vec.filled(n, 0)
+    let tmp_k: Vec<f32> = Vec.filled(n, 0.0)
+    loop (width: u64 = 1) {
+        if width >= n { break }
+        loop (left: u64 = 0) {
+            if left >= n { break }
+            let mid = if left + width < n { left + width } else { n }
+            let right = if left + width * 2 < n { left + width * 2 } else { n }
+            let i = left
+            let j = mid
+            let k = left
+            loop {
+                if i < mid && j < right {
+                    if keys[i] <= keys[j] {
+                        tmp_r[k] = row[i]; tmp_k[k] = keys[i]; i += 1
+                    } else {
+                        tmp_r[k] = row[j]; tmp_k[k] = keys[j]; j += 1
+                    }
+                    k += 1
+                    continue
+                }
+                break
+            }
+            loop {
+                if i < mid { tmp_r[k] = row[i]; tmp_k[k] = keys[i]; i += 1; k += 1; continue }
+                break
+            }
+            loop {
+                if j < right { tmp_r[k] = row[j]; tmp_k[k] = keys[j]; j += 1; k += 1; continue }
+                break
+            }
+            for p in left..right {
+                row[p] = tmp_r[p]
+                keys[p] = tmp_k[p]
+            }
+            continue(left + width * 2)
+        }
+        continue(width * 2)
+    }
+}
+
+/// Stage 4: Barycenter crossing minimization over real + dummy nodes (O(N log N) per layer)
+priv fn order_layers(g: bdiag_core.graph_ir.Graph, mut lnodes: Vec<LayoutNode>, preds: [Vec<u64>], succs: [Vec<u64>], num_layers: u32) -> Vec<Vec<u64>> {
+    let layers: Vec<Vec<u64>> = Vec.with_capacity(num_layers.to_u64())
+    for _ in 0..num_layers.to_u64() { layers.push([]) }
+    for i in 0..lnodes.len() {
+        let l = lnodes[i].layer.to_u64()
+        if l < layers.len() {
+            lnodes[i].order = layers[l].len().to_u32()
+            layers[l].push(i)
+        }
+    }
+    if num_layers <= 1 { return layers }
+
+    let has_sg = !g.subgraphs.is_empty()
+    let sweeps = if lnodes.len() > 500 { bdiag_core.error.MAX_SWEEPS_LARGE } else { bdiag_core.error.MAX_SWEEPS }
+    for sw in 0..sweeps.to_u64() {
+        let forward = (sw % 2) == 0
+        for step in 1..num_layers.to_u64() {
+            let l = if forward { step } else { num_layers.to_u64() - 1 - step }
+            let rlen = layers[l].len()
+            if rlen <= 1 { continue }
+
+            let keys: Vec<f32> = Vec.with_capacity(rlen)
+            for idx in 0..rlen {
+                let u = layers[l][idx]
+                let neighbors = if forward { preds[u].view_of() } else { succs[u].view_of() }
+                let bary = if neighbors.is_empty() {
+                    idx.to_f32()
+                } else {
+                    let sum: f32 = 0.0
+                    for ni in 0..neighbors.len() {
+                        sum += lnodes[neighbors[ni]].order.to_f32()
+                    }
+                    sum / neighbors.len().to_f32()
+                }
+                // Mild subgraph affinity keeps sibling cluster members contiguous without disrupting DAG order
+                let sg_bias: f32 = if has_sg && !lnodes[u].is_dummy {
+                    match g.nodes[lnodes[u].real_idx].subgraph {
+                        .Some(sg) => (sg.to_f32() + 1.0) * 0.02
+                        .None => 0.0
+                    }
+                } else { 0.0 }
+                keys.push(bary + sg_bias)
+            }
+            merge_sort_layer(mut layers[l], mut keys)
+            for i in 0..rlen {
+                let u = layers[l][i]
+                lnodes[u].order = i.to_u32()
+            }
+        }
+    }
+    layers
+}
+
+priv fn same_opt_u32(a: Option<u32>, b: Option<u32>) -> bool {
+    match a {
+        .Some(av) => match b {
+            .Some(bv) => av == bv
+            .None => false
+        }
+        .None => b is .None
+    }
+}
+
+priv fn is_in_subgraph(g: bdiag_core.graph_ir.Graph, sg_opt: Option<u32>, target_si: u64) -> bool {
+    loop (cur: Option<u32> = sg_opt, depth: u32 = 0) {
+        if depth > bdiag_core.error.MAX_NESTING_DEPTH { return false }
+        match cur {
+            .Some(s) => {
+                if s.to_u64() == target_si { return true }
+                if s.to_u64() < g.subgraphs.len() {
+                    continue(g.subgraphs[s.to_u64()].parent, depth + 1)
+                }
+                return false
+            }
+            .None => return false
+        }
+    }
+}
+
+/// Stage 5: Aligned coordinate assignment + compound subgraph bounding boxes
+priv fn assign_coordinates(mut g: bdiag_core.graph_ir.Graph, mut lnodes: Vec<LayoutNode>, layers: [Vec<u64>], chains: [Vec<u64>], fonts: bdiag_core.font.FontRegistry) -> (f32, f32, f32) {
+    let horiz = g.direction == .LR || g.direction == .RL
+    let rev = g.direction == .BT || g.direction == .RL
+    let margin: f32 = 44.0
+    let title_pad: f32 = if g.title.is_empty() { 0.0 } else { 32.0 }
+
+    // Compute adaptive spacing based on longest edge label & subgraph nesting
+    let max_edge_lbl_w: f32 = 0.0
+    for ei in 0..g.edges.len() {
+        if !g.edges[ei].label.is_empty() {
+            let lm = bdiag_core.font.FontRegistry.measure_line(fonts, 11.5, g.edges[ei].label, false)
+            if lm.width > max_edge_lbl_w { max_edge_lbl_w = lm.width }
+        }
+    }
+    let node_gap: f32 = if max_edge_lbl_w > 0.0 { 54.0 } else { 46.0 }
+    let dummy_gap: f32 = if max_edge_lbl_w > 0.0 { 28.0 } else { 24.0 }
+    let rank_gap: f32 = if horiz {
+        bdiag_core.math_det.max_f32(84.0, bdiag_core.math_det.min_f32(max_edge_lbl_w + 54.0, 180.0))
+    } else {
+        if !g.subgraphs.is_empty() { 104.0 } else if max_edge_lbl_w > 0.0 { 86.0 } else { 80.0 }
+    }
+
+    let n_layers = layers.len()
+    let sl_counts: Vec<u32> = Vec.filled(g.nodes.len(), 0)
+    for ei in 0..g.edges.len() {
+        let e = g.edges[ei]
+        if e.style != .Invisible && e.src == e.dst && e.src.to_u64() < sl_counts.len() {
+            sl_counts[e.src.to_u64()] += 1
+        }
+    }
+    let layer_cross: Vec<f32> = Vec.with_capacity(n_layers)
+    let layer_main: Vec<f32> = Vec.with_capacity(n_layers)
+    let max_cross: f32 = 0.0
+
+    for l in 0..n_layers {
+        let row = layers[l].view_of()
+        let total_c: f32 = 0.0
+        let max_m: f32 = 0.0
+        for i in 0..row.len() {
+            let nd = lnodes[row[i]]
+            let c_dim = if horiz { nd.height } else { nd.width }
+            let m_dim = if horiz { nd.width } else { nd.height }
+            if i > 0 {
+                let prev_u = row[i - 1]
+                let prev_dummy = lnodes[prev_u].is_dummy
+                total_c += if nd.is_dummy || prev_dummy { dummy_gap } else { node_gap }
+                if !horiz && !prev_dummy {
+                    let prev_sl = sl_counts[lnodes[prev_u].real_idx]
+                    if prev_sl > 0 {
+                        total_c += 22.0 + prev_sl.to_f32() * 10.0
+                    }
+                }
+            }
+            total_c += c_dim
+            if m_dim > max_m { max_m = m_dim }
+        }
+        layer_cross.push(total_c)
+        layer_main.push(max_m)
+        if total_c > max_cross { max_cross = total_c }
+    }
+
+    let sg_headroom: f32 = if g.subgraphs.is_empty() { 0.0 } else { 22.0 }
+    let cur_main: f32 = margin + sg_headroom + (if horiz { 0.0 } else { title_pad })
+    for step in 0..n_layers {
+        let l = if rev { n_layers - 1 - step } else { step }
+        let row = layers[l].view_of()
+        let start_c = margin + (if horiz { title_pad + sg_headroom } else { 0.0 }) + (max_cross - layer_cross[l]) * 0.5
+        let cur_c = start_c
+        for i in 0..row.len() {
+            let u = row[i]
+            if i > 0 {
+                let prev_u = row[i - 1]
+                let prev_dummy = lnodes[prev_u].is_dummy
+                cur_c += if lnodes[u].is_dummy || prev_dummy { dummy_gap } else { node_gap }
+                if !horiz && !prev_dummy {
+                    let prev_sl = sl_counts[lnodes[prev_u].real_idx]
+                    if prev_sl > 0 {
+                        cur_c += 22.0 + prev_sl.to_f32() * 10.0
+                    }
+                }
+            }
+            if lnodes[u].is_dummy {
+                if horiz {
+                    lnodes[u].width = layer_main[l]
+                } else {
+                    lnodes[u].height = layer_main[l]
+                }
+            }
+            let w = lnodes[u].width
+            let h = lnodes[u].height
+            if horiz {
+                lnodes[u].x = bdiag_core.math_det.snap_pt(cur_main + (layer_main[l] - w) * 0.5)
+                lnodes[u].y = bdiag_core.math_det.snap_pt(cur_c)
+                cur_c += h
+            } else {
+                lnodes[u].x = bdiag_core.math_det.snap_pt(cur_c)
+                lnodes[u].y = bdiag_core.math_det.snap_pt(cur_main + (layer_main[l] - h) * 0.5)
+                cur_c += w
+            }
+            if !lnodes[u].is_dummy {
+                let ri = lnodes[u].real_idx
+                g.nodes[ri].x = lnodes[u].x
+                g.nodes[ri].y = lnodes[u].y
+            }
+        }
+        cur_main += layer_main[l] + rank_gap
+    }
+
+    // Compute subgraph bounding boxes (bottom-up so nested subgraphs encompass children + internal dummy corridors)
+    let extra_right: f32 = 0.0
+    let extra_bottom: f32 = 0.0
+    let n_sg = g.subgraphs.len()
+    for rev_si in 0..n_sg {
+        let si = n_sg - 1 - rev_si
+        let min_x: f32 = 1e9
+        let min_y: f32 = 1e9
+        let max_x: f32 = -1e9
+        let max_y: f32 = -1e9
+        let min_layer: u32 = 1_000_000
+        let max_layer: u32 = 0
+        let found = false
+        for ni in 0..g.nodes.len() {
+            match g.nodes[ni].subgraph {
+                .Some(sg) if sg.to_u64() == si => {
+                    found = true
+                    let nd = g.nodes[ni]
+                    if nd.x < min_x { min_x = nd.x }
+                    if nd.y < min_y { min_y = nd.y }
+                    if nd.x + nd.width > max_x { max_x = nd.x + nd.width }
+                    if nd.y + nd.height > max_y { max_y = nd.y + nd.height }
+                    if nd.layer < min_layer { min_layer = nd.layer }
+                    if nd.layer > max_layer { max_layer = nd.layer }
+                }
+                _ => {}
+            }
+        }
+        for cj in 0..n_sg {
+            match g.subgraphs[cj].parent {
+                .Some(p) if p.to_u64() == si => {
+                    let cb = g.subgraphs[cj].bbox
+                    if cb.w > 0.0 && cb.h > 0.0 {
+                        found = true
+                        if cb.x < min_x { min_x = cb.x }
+                        if cb.y < min_y { min_y = cb.y }
+                        if cb.x + cb.w > max_x { max_x = cb.x + cb.w }
+                        if cb.y + cb.h > max_y { max_y = cb.y + cb.h }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if found {
+            for ni in 0..g.nodes.len() {
+                if is_in_subgraph(g, g.nodes[ni].subgraph, si) {
+                    if g.nodes[ni].layer < min_layer { min_layer = g.nodes[ni].layer }
+                    if g.nodes[ni].layer > max_layer { max_layer = g.nodes[ni].layer }
+                }
+            }
+            let pad_chk: f32 = 16.0
+            for ei in 0..chains.len() {
+                let ch = chains[ei].view_of()
+                if ch.len() <= 2 { continue }
+                let su = g.edges[ei].src.to_u64()
+                let du = g.edges[ei].dst.to_u64()
+                if su >= g.nodes.len() || du >= g.nodes.len() { continue }
+                let s_in = is_in_subgraph(g, g.nodes[su].subgraph, si)
+                let d_in = is_in_subgraph(g, g.nodes[du].subgraph, si)
+                if !s_in && !d_in { continue }
+                let both_in = s_in && d_in
+                for ci in 1..(ch.len() - 1) {
+                    let dm = lnodes[ch[ci]]
+                    if !both_in && (dm.layer < min_layer || dm.layer > max_layer) { continue }
+                    let cand_min_x = bdiag_core.math_det.min_f32(min_x, dm.x)
+                    let cand_max_x = bdiag_core.math_det.max_f32(max_x, dm.x + dm.width)
+                    let cand_min_y = bdiag_core.math_det.min_f32(min_y, dm.y)
+                    let cand_max_y = bdiag_core.math_det.max_f32(max_y, dm.y + dm.height)
+                    let safe = if both_in {
+                        true
+                    } else {
+                        let cand_box = bdiag_core.scene.Rect.new(
+                            cand_min_x - pad_chk,
+                            cand_min_y - pad_chk,
+                            (cand_max_x + pad_chk) - (cand_min_x - pad_chk),
+                            (cand_max_y + pad_chk) - (cand_min_y - pad_chk),
+                        )
+                        for oi in 0..g.nodes.len() {
+                            if is_in_subgraph(g, g.nodes[oi].subgraph, si) { continue }
+                            let on = g.nodes[oi]
+                            let obox = bdiag_core.scene.Rect.new(on.x, on.y, on.width, on.height)
+                            if rects_clash(cand_box, obox, 2.0) { break false }
+                        } else { true }
+                    }
+                    if safe {
+                        min_x = cand_min_x
+                        max_x = cand_max_x
+                        min_y = cand_min_y
+                        max_y = cand_max_y
+                    }
+                }
+            }
+
+            let pad: f32 = 16.0
+            let head: f32 = 34.0
+            let title_w = if g.subgraphs[si].title.is_empty() { 0.0 } else {
+                bdiag_core.font.FontRegistry.measure_line(fonts, 12.0, g.subgraphs[si].title, true).width + 24.0
+            }
+            let bx = bdiag_core.math_det.max_f32(8.0, min_x - pad)
+            let by = bdiag_core.math_det.max_f32(8.0, min_y - head)
+            let bw = bdiag_core.math_det.max_f32((max_x + pad) - bx, title_w)
+            let bh = (max_y + pad) - by
+            g.subgraphs[si].bbox = bdiag_core.scene.Rect.new(bx, by, bw, bh)
+            if bx + bw + 24.0 > extra_right { extra_right = bx + bw + 24.0 }
+            if by + bh + 24.0 > extra_bottom { extra_bottom = by + bh + 24.0 }
+        }
+    }
+
+    let total_w = if horiz { cur_main - rank_gap + margin } else { max_cross + margin * 2.0 }
+    let total_h = if horiz { max_cross + margin * 2.0 + title_pad + sg_headroom } else { cur_main - rank_gap + margin }
+    (
+        bdiag_core.math_det.snap_pt(bdiag_core.math_det.max_f32(bdiag_core.math_det.max_f32(total_w, extra_right), 160.0)),
+        bdiag_core.math_det.snap_pt(bdiag_core.math_det.max_f32(bdiag_core.math_det.max_f32(total_h, extra_bottom), 100.0)),
+        rank_gap,
+    )
+}
+
+/// Compute exact boundary attachment point on any node shape (fixes Diamond/Circle/Hexagon port gaps!)
+priv fn node_port_point(nd: bdiag_core.graph_ir.GNode, horiz: bool, on_far_side: bool, frac: f32) -> (f32, f32) {
+    let cx = nd.x + nd.width * 0.5
+    let cy = nd.y + nd.height * 0.5
+    let rx = nd.width * 0.5
+    let ry = nd.height * 0.5
+
+    if nd.shape == .Diamond {
+        // Diamond boundary: |u| + |v| = 1 where u = (x - cx)/rx, v = (y - cy)/ry
+        if horiz {
+            let py = nd.y + nd.height * bdiag_core.math_det.clamp_f32(frac, 0.25, 0.75)
+            let v = bdiag_core.math_det.abs_f32(py - cy) / bdiag_core.math_det.max_f32(ry, 1.0)
+            let dx = rx * bdiag_core.math_det.max_f32(1.0 - v, 0.0)
+            let px = if on_far_side { cx + dx } else { cx - dx }
+            return (bdiag_core.math_det.snap_pt(px), bdiag_core.math_det.snap_pt(py))
+        } else {
+            let px = nd.x + nd.width * bdiag_core.math_det.clamp_f32(frac, 0.25, 0.75)
+            let u = bdiag_core.math_det.abs_f32(px - cx) / bdiag_core.math_det.max_f32(rx, 1.0)
+            let dy = ry * bdiag_core.math_det.max_f32(1.0 - u, 0.0)
+            let py = if on_far_side { cy + dy } else { cy - dy }
+            return (bdiag_core.math_det.snap_pt(px), bdiag_core.math_det.snap_pt(py))
+        }
+    }
+
+    if nd.shape == .Circle || nd.shape == .DoubleCircle || nd.shape == .StartDot || nd.shape == .EndDot {
+        let eff_rx: f32 = if nd.shape == .StartDot { 9.0 } else if nd.shape == .EndDot { 11.0 } else { rx }
+        let eff_ry: f32 = if nd.shape == .StartDot { 9.0 } else if nd.shape == .EndDot { 11.0 } else { ry }
+        if horiz {
+            let py = cy + (bdiag_core.math_det.clamp_f32(frac, 0.25, 0.75) - 0.5) * 2.0 * eff_ry
+            let v = (py - cy) / bdiag_core.math_det.max_f32(eff_ry, 1.0)
+            let dx = eff_rx * bdiag_core.math_det.sqrt_f32(bdiag_core.math_det.max_f32(1.0 - v * v, 0.0))
+            return (bdiag_core.math_det.snap_pt(if on_far_side { cx + dx } else { cx - dx }), bdiag_core.math_det.snap_pt(py))
+        } else {
+            let px = cx + (bdiag_core.math_det.clamp_f32(frac, 0.25, 0.75) - 0.5) * 2.0 * eff_rx
+            let u = (px - cx) / bdiag_core.math_det.max_f32(eff_rx, 1.0)
+            let dy = eff_ry * bdiag_core.math_det.sqrt_f32(bdiag_core.math_det.max_f32(1.0 - u * u, 0.0))
+            return (bdiag_core.math_det.snap_pt(px), bdiag_core.math_det.snap_pt(if on_far_side { cy + dy } else { cy - dy }))
+        }
+    }
+
+    if nd.shape == .Asymmetric {
+        // Left edge has inward V-notch to (x + notch, cy); top/right/bottom are flat
+        let notch = bdiag_core.math_det.min_f32(14.0, nd.width * 0.2)
+        if horiz && !on_far_side {
+            let py = nd.y + nd.height * bdiag_core.math_det.clamp_f32(frac, 0.15, 0.85)
+            let v = bdiag_core.math_det.abs_f32(py - cy) / bdiag_core.math_det.max_f32(ry, 1.0)
+            let px = nd.x + notch * bdiag_core.math_det.max_f32(1.0 - v, 0.0)
+            return (bdiag_core.math_det.snap_pt(px), bdiag_core.math_det.snap_pt(py))
+        }
+    }
+
+    if nd.shape == .Hexagon {
+        let inset = bdiag_core.math_det.min_f32(14.0, nd.width * 0.22)
+        if horiz {
+            let py = nd.y + nd.height * bdiag_core.math_det.clamp_f32(frac, 0.2, 0.8)
+            let v = bdiag_core.math_det.abs_f32(py - cy) / bdiag_core.math_det.max_f32(ry, 1.0)
+            let px = if on_far_side { nd.x + nd.width - inset * v } else { nd.x + inset * v }
+            return (bdiag_core.math_det.snap_pt(px), bdiag_core.math_det.snap_pt(py))
+        } else {
+            let flat_w = bdiag_core.math_det.max_f32(nd.width - 2.0 * inset, 1.0)
+            let px = nd.x + inset + flat_w * frac
+            let py = if on_far_side { nd.y + nd.height } else { nd.y }
+            return (bdiag_core.math_det.snap_pt(px), bdiag_core.math_det.snap_pt(py))
+        }
+    }
+
+    if nd.shape == .Parallelogram {
+        let skew: f32 = 12.0
+        if horiz {
+            let t = bdiag_core.math_det.clamp_f32(frac, 0.15, 0.85)
+            let py = nd.y + nd.height * t
+            let px = if on_far_side { nd.x + nd.width - skew * t } else { nd.x + skew * (1.0 - t) }
+            return (bdiag_core.math_det.snap_pt(px), bdiag_core.math_det.snap_pt(py))
+        } else {
+            let span = bdiag_core.math_det.max_f32(nd.width - skew, 1.0)
+            let px = if on_far_side { nd.x + span * frac } else { nd.x + skew + span * frac }
+            let py = if on_far_side { nd.y + nd.height } else { nd.y }
+            return (bdiag_core.math_det.snap_pt(px), bdiag_core.math_det.snap_pt(py))
+        }
+    }
+
+    if nd.shape == .ParallelogramAlt {
+        let skew: f32 = 12.0
+        if horiz {
+            let t = bdiag_core.math_det.clamp_f32(frac, 0.15, 0.85)
+            let py = nd.y + nd.height * t
+            let px = if on_far_side { nd.x + nd.width - skew * (1.0 - t) } else { nd.x + skew * t }
+            return (bdiag_core.math_det.snap_pt(px), bdiag_core.math_det.snap_pt(py))
+        } else {
+            let span = bdiag_core.math_det.max_f32(nd.width - skew, 1.0)
+            let px = if on_far_side { nd.x + skew + span * frac } else { nd.x + span * frac }
+            let py = if on_far_side { nd.y + nd.height } else { nd.y }
+            return (bdiag_core.math_det.snap_pt(px), bdiag_core.math_det.snap_pt(py))
+        }
+    }
+
+    if nd.shape == .Trapezoid {
+        let skew: f32 = 12.0
+        if horiz {
+            let t = bdiag_core.math_det.clamp_f32(frac, 0.15, 0.85)
+            let py = nd.y + nd.height * t
+            let px = if on_far_side { nd.x + nd.width - skew * (1.0 - t) } else { nd.x + skew * (1.0 - t) }
+            return (bdiag_core.math_det.snap_pt(px), bdiag_core.math_det.snap_pt(py))
+        } else {
+            let px = if on_far_side {
+                nd.x + nd.width * frac
+            } else {
+                nd.x + skew + bdiag_core.math_det.max_f32(nd.width - 2.0 * skew, 1.0) * frac
+            }
+            let py = if on_far_side { nd.y + nd.height } else { nd.y }
+            return (bdiag_core.math_det.snap_pt(px), bdiag_core.math_det.snap_pt(py))
+        }
+    }
+
+    // Rectangular / Stadium / Cylinder default
+    if horiz {
+        let px = if on_far_side { nd.x + nd.width } else { nd.x }
+        let py = nd.y + nd.height * frac
+        (bdiag_core.math_det.snap_pt(px), bdiag_core.math_det.snap_pt(py))
+    } else {
+        let px = nd.x + nd.width * frac
+        let py = if on_far_side { nd.y + nd.height } else { nd.y }
+        (bdiag_core.math_det.snap_pt(px), bdiag_core.math_det.snap_pt(py))
+    }
+}
+
+priv fn emit_bar_marker(mut sc: bdiag_core.scene.Scene, x1: f32, y1: f32, ux: f32, uy: f32, px: f32, py: f32, dist_back: f32, col: bdiag_core.scene.Rgba8) {
+    let cmds: Vec<bdiag_core.scene.PathCmd> = [
+        .MoveTo(x1 - ux * dist_back + px * 5.0, y1 - uy * dist_back + py * 5.0),
+        .LineTo(x1 - ux * dist_back - px * 5.0, y1 - uy * dist_back - py * 5.0),
+    ]
+    let _ = bdiag_core.scene.Scene.add_path(mut sc, move cmds, .None, .Some(.Solid(col)), bdiag_core.scene.StrokeStyle.solid(1.6))
+}
+
+priv fn emit_crow_foot(mut sc: bdiag_core.scene.Scene, x1: f32, y1: f32, ux: f32, uy: f32, px: f32, py: f32, col: bdiag_core.scene.Rgba8) {
+    let bx = x1 - ux * 9.0
+    let by = y1 - uy * 9.0
+    let cmds: Vec<bdiag_core.scene.PathCmd> = [
+        .MoveTo(bx, by), .LineTo(x1 + px * 5.5, y1 + py * 5.5),
+        .MoveTo(bx, by), .LineTo(x1, y1),
+        .MoveTo(bx, by), .LineTo(x1 - px * 5.5, y1 - py * 5.5),
+    ]
+    let _ = bdiag_core.scene.Scene.add_path(mut sc, move cmds, .None, .Some(.Solid(col)), bdiag_core.scene.StrokeStyle.solid(1.5))
+}
+
+priv fn emit_arrowhead(mut sc: bdiag_core.scene.Scene, x0: f32, y0: f32, x1: f32, y1: f32, kind: bdiag_core.graph_ir.ArrowKind, col: bdiag_core.scene.Rgba8) {
+    if kind == .None { return }
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let dist = bdiag_core.math_det.sqrt_f32(dx * dx + dy * dy)
+    if dist < 1e-4 { return }
+    let ux = dx / dist
+    let uy = dy / dist
+    let px = -uy
+    let py = ux
+    let len: f32 = 9.0
+    let half_w: f32 = 4.5
+    let white = bdiag_core.scene.Rgba8.rgb(255, 255, 255)
+
+    let cmds: Vec<bdiag_core.scene.PathCmd> = []
+    match kind {
+        .Normal => {
+            cmds.push(.MoveTo(x1, y1))
+            cmds.push(.LineTo(x1 - ux * len + px * half_w, y1 - uy * len + py * half_w))
+            cmds.push(.LineTo(x1 - ux * len - px * half_w, y1 - uy * len - py * half_w))
+            cmds.push(.Close)
+            let _ = bdiag_core.scene.Scene.add_path(mut sc, move cmds, .Some(.Solid(col)), .None, bdiag_core.scene.StrokeStyle.solid(1.0))
+        }
+        .HollowTriangle => {
+            cmds.push(.MoveTo(x1, y1))
+            cmds.push(.LineTo(x1 - ux * 10.5 + px * 5.5, y1 - uy * 10.5 + py * 5.5))
+            cmds.push(.LineTo(x1 - ux * 10.5 - px * 5.5, y1 - uy * 10.5 - py * 5.5))
+            cmds.push(.Close)
+            let _ = bdiag_core.scene.Scene.add_path(mut sc, move cmds, .Some(.Solid(white)), .Some(.Solid(col)), bdiag_core.scene.StrokeStyle.solid(1.5))
+        }
+        .Open => {
+            cmds.push(.MoveTo(x1 - ux * len + px * half_w, y1 - uy * len + py * half_w))
+            cmds.push(.LineTo(x1, y1))
+            cmds.push(.LineTo(x1 - ux * len - px * half_w, y1 - uy * len - py * half_w))
+            let _ = bdiag_core.scene.Scene.add_path(mut sc, move cmds, .None, .Some(.Solid(col)), bdiag_core.scene.StrokeStyle.solid(1.6))
+        }
+        .Diamond => {
+            cmds.push(.MoveTo(x1, y1))
+            cmds.push(.LineTo(x1 - ux * 6.0 + px * 4.5, y1 - uy * 6.0 + py * 4.5))
+            cmds.push(.LineTo(x1 - ux * 12.0, y1 - uy * 12.0))
+            cmds.push(.LineTo(x1 - ux * 6.0 - px * 4.5, y1 - uy * 6.0 - py * 4.5))
+            cmds.push(.Close)
+            let _ = bdiag_core.scene.Scene.add_path(mut sc, move cmds, .Some(.Solid(col)), .Some(.Solid(col)), bdiag_core.scene.StrokeStyle.solid(1.2))
+        }
+        .HollowDiamond => {
+            cmds.push(.MoveTo(x1, y1))
+            cmds.push(.LineTo(x1 - ux * 6.0 + px * 4.5, y1 - uy * 6.0 + py * 4.5))
+            cmds.push(.LineTo(x1 - ux * 12.0, y1 - uy * 12.0))
+            cmds.push(.LineTo(x1 - ux * 6.0 - px * 4.5, y1 - uy * 6.0 - py * 4.5))
+            cmds.push(.Close)
+            let _ = bdiag_core.scene.Scene.add_path(mut sc, move cmds, .Some(.Solid(white)), .Some(.Solid(col)), bdiag_core.scene.StrokeStyle.solid(1.4))
+        }
+        .Circle => {
+            let cc = bdiag_core.scene.circle_path(x1 - ux * 4.5, y1 - uy * 4.5, 4.0)
+            let _ = bdiag_core.scene.Scene.add_path(mut sc, move cc, .Some(.Solid(white)), .Some(.Solid(col)), bdiag_core.scene.StrokeStyle.solid(1.5))
+        }
+        .CrowMany => {
+            emit_crow_foot(mut sc, x1, y1, ux, uy, px, py, col)
+        }
+        .CrowOneMany => {
+            emit_crow_foot(mut sc, x1, y1, ux, uy, px, py, col)
+            emit_bar_marker(mut sc, x1, y1, ux, uy, px, py, 11.0, col)
+        }
+        .CrowZeroMany => {
+            emit_crow_foot(mut sc, x1, y1, ux, uy, px, py, col)
+            let cc = bdiag_core.scene.circle_path(x1 - ux * 13.5, y1 - uy * 13.5, 3.8)
+            let _ = bdiag_core.scene.Scene.add_path(mut sc, move cc, .Some(.Solid(white)), .Some(.Solid(col)), bdiag_core.scene.StrokeStyle.solid(1.5))
+        }
+        .CrowOne => {
+            emit_bar_marker(mut sc, x1, y1, ux, uy, px, py, 5.0, col)
+        }
+        .CrowOneOnly => {
+            emit_bar_marker(mut sc, x1, y1, ux, uy, px, py, 4.5, col)
+            emit_bar_marker(mut sc, x1, y1, ux, uy, px, py, 8.5, col)
+        }
+        .CrowZeroOne => {
+            emit_bar_marker(mut sc, x1, y1, ux, uy, px, py, 4.5, col)
+            let cc = bdiag_core.scene.circle_path(x1 - ux * 11.0, y1 - uy * 11.0, 3.8)
+            let _ = bdiag_core.scene.Scene.add_path(mut sc, move cc, .Some(.Solid(white)), .Some(.Solid(col)), bdiag_core.scene.StrokeStyle.solid(1.5))
+        }
+        .Cross => {
+            cmds.push(.MoveTo(x1 - ux * 8.0 + px * 4.0, y1 - uy * 8.0 + py * 4.0))
+            cmds.push(.LineTo(x1 - ux * 2.0 - px * 4.0, y1 - uy * 2.0 - py * 4.0))
+            cmds.push(.MoveTo(x1 - ux * 8.0 - px * 4.0, y1 - uy * 8.0 - py * 4.0))
+            cmds.push(.LineTo(x1 - ux * 2.0 + px * 4.0, y1 - uy * 2.0 + py * 4.0))
+            let _ = bdiag_core.scene.Scene.add_path(mut sc, move cmds, .None, .Some(.Solid(col)), bdiag_core.scene.StrokeStyle.solid(1.6))
+        }
+        .None => {}
+    }
+}
+
+priv fn append_orth_step(mut pcmds: Vec<bdiag_core.scene.PathCmd>, mut segs: Vec<bdiag_core.scene.EdgeSeg>, x0: f32, y0: f32, x1: f32, y1: f32, horiz: bool, track_off: f32) {
+    if horiz {
+        if bdiag_core.math_det.abs_f32(y0 - y1) < 1.0 && bdiag_core.math_det.abs_f32(track_off) < 1.0 {
+            pcmds.push(.LineTo(x1, y1))
+            segs.push(bdiag_core.scene.EdgeSeg { x0, y0, x1, y1 })
+        } else {
+            let mx = bdiag_core.math_det.snap_pt((x0 + x1) * 0.5 + track_off)
+            pcmds.push(.LineTo(mx, y0))
+            pcmds.push(.LineTo(mx, y1))
+            pcmds.push(.LineTo(x1, y1))
+            segs.push(bdiag_core.scene.EdgeSeg { x0, y0, x1: mx, y1: y0 })
+            segs.push(bdiag_core.scene.EdgeSeg { x0: mx, y0, x1: mx, y1 })
+            segs.push(bdiag_core.scene.EdgeSeg { x0: mx, y0: y1, x1, y1 })
+        }
+    } else {
+        if bdiag_core.math_det.abs_f32(x0 - x1) < 1.0 && bdiag_core.math_det.abs_f32(track_off) < 1.0 {
+            pcmds.push(.LineTo(x1, y1))
+            segs.push(bdiag_core.scene.EdgeSeg { x0, y0, x1, y1 })
+        } else {
+            let my = bdiag_core.math_det.snap_pt((y0 + y1) * 0.5 + track_off)
+            pcmds.push(.LineTo(x0, my))
+            pcmds.push(.LineTo(x1, my))
+            pcmds.push(.LineTo(x1, y1))
+            segs.push(bdiag_core.scene.EdgeSeg { x0, y0, x1: x0, y1: my })
+            segs.push(bdiag_core.scene.EdgeSeg { x0, y0: my, x1, y1: my })
+            segs.push(bdiag_core.scene.EdgeSeg { x0: x1, y0: my, x1, y1 })
+        }
+    }
+}
+
+priv fn rects_clash(a: bdiag_core.scene.Rect, b: bdiag_core.scene.Rect, pad: f32) -> bool {
+    (a.x - pad) < (b.x + b.w) && (b.x - pad) < (a.x + a.w) && (a.y - pad) < (b.y + b.h) && (b.y - pad) < (a.y + a.h)
+}
+
+priv fn rect_hits_seg(a: bdiag_core.scene.Rect, sg: bdiag_core.scene.EdgeSeg, pad: f32) -> bool {
+    let sx0 = bdiag_core.math_det.min_f32(sg.x0, sg.x1)
+    let sy0 = bdiag_core.math_det.min_f32(sg.y0, sg.y1)
+    let sx1 = bdiag_core.math_det.max_f32(sg.x0, sg.x1)
+    let sy1 = bdiag_core.math_det.max_f32(sg.y0, sg.y1)
+    rects_clash(a, bdiag_core.scene.Rect.new(sx0, sy0, bdiag_core.math_det.max_f32(sx1 - sx0, 1.0), bdiag_core.math_det.max_f32(sy1 - sy0, 1.0)), pad)
+}
+
+/// Sort all edge attachments sharing a single `(node, face)` by cross-axis neighbor center
+/// with a deterministic antiparallel tie-break (`orig_src < orig_dst` precedes `orig_src > orig_dst` on BOTH faces).
+priv fn sort_node_face_ports(
+    g: bdiag_core.graph_ir.Graph,
+    lnodes: [LayoutNode],
+    chains: [Vec<u64>],
+    dir: bdiag_core.graph_ir.Direction,
+    mut ports: Vec<u64>,
+    mut edge_s_frac: Vec<f32>,
+    mut edge_d_frac: Vec<f32>,
+    mut edge_s_deg: Vec<u32>,
+) {
+    let horiz = dir == .LR || dir == .RL
+    let plen = ports.len()
+    if plen > 1 {
+        let keys: Vec<f32> = Vec.with_capacity(plen)
+        for k in 0..plen {
+            let tag = ports[k]
+            let ei = tag / 2
+            let is_dst = (tag % 2) == 1
+            let e = g.edges[ei]
+            let ch = chains[ei].view_of()
+            let other_idx = if is_dst { e.src.to_u64() } else { e.dst.to_u64() }
+            let other = g.nodes[other_idx]
+            let other_c = if horiz { other.y + other.height * 0.5 } else { other.x + other.width * 0.5 }
+            let hop_c = if ch.len() > 2 {
+                let dm = if is_dst { lnodes[ch[ch.len() - 2]] } else { lnodes[ch[1]] }
+                if horiz { dm.y + dm.height * 0.5 } else { dm.x + dm.width * 0.5 }
+            } else {
+                other_c
+            }
+            let orig_s = if e.reversed { e.dst } else { e.src }
+            let orig_d = if e.reversed { e.src } else { e.dst }
+            let dir_tie: f32 = if orig_s < orig_d { 0.0 } else { 0.05 }
+            keys.push(hop_c + dir_tie + ei.to_f32() * 1e-5)
+        }
+        merge_sort_layer(mut ports, mut keys)
+    }
+    for k in 0..plen {
+        let tag = ports[k]
+        let ei = tag / 2
+        let is_dst = (tag % 2) == 1
+        let frac = if plen <= 1 { 0.5 } else { (k.to_f32() + 1.0) / (plen.to_f32() + 1.0) }
+        if is_dst {
+            edge_d_frac[ei] = frac
+        } else {
+            edge_s_frac[ei] = frac
+            edge_s_deg[ei] = plen.to_u32()
+        }
+    }
+}
+
+pub fn layout_graph(mut g: bdiag_core.graph_ir.Graph, fonts: bdiag_core.font.FontRegistry) -> bdiag_core.scene.Scene {
+    measure_nodes(mut g, fonts)
+    remove_cycles(mut g)
+    let num_layers = assign_layers(mut g)
+    let (lnodes, chains, preds, succs) = build_layout_graph(g)
+    let layers = order_layers(g, mut lnodes, preds.view_of(), succs.view_of(), num_layers)
+    let (w_init, h_init, rank_gap) = assign_coordinates(mut g, mut lnodes, layers.view_of(), chains.view_of(), fonts)
+    let w = w_init
+    let h = h_init
+
+    let bg = bdiag_core.scene.Rgba8.rgb(255, 255, 255)
+    let sc = bdiag_core.scene.Scene.new(w, h, .Some(bg))
+    let font_id = bdiag_core.scene.FontIdx { raw: 0 }
+
+    let stroke_col = bdiag_core.scene.Rgba8.rgb(51, 65, 85)
+    let fill_col = bdiag_core.scene.Rgba8.rgb(248, 250, 252)
+    let text_col = bdiag_core.scene.Rgba8.rgb(15, 23, 42)
+    let muted_col = bdiag_core.scene.Rgba8.rgb(100, 116, 139)
+    let cluster_fill = bdiag_core.scene.Rgba8.rgba(241, 245, 249, 180)
+    let cluster_stroke = bdiag_core.scene.Rgba8.rgb(148, 163, 184)
+    let edge_col = bdiag_core.scene.Rgba8.rgb(71, 85, 105)
+
+    if !g.title.is_empty() {
+        let tm = bdiag_core.font.FontRegistry.measure_line(fonts, 15.0, g.title, true)
+        let run = bdiag_core.font.FontRegistry.shape_run(fonts, font_id, 15.0, (w - tm.width) * 0.5, 22.0, .Start, .Bold, g.title, text_col)
+        let _ = bdiag_core.scene.Scene.add_node(mut sc, .GlyphRun(move run))
+    }
+
+    // 1. Subgraph clusters (preserve exact subgraph-index -> SemanticMeta-index map even when empty subgraphs are skipped!)
+    let sg_to_meta: Vec<Option<u32>> = Vec.filled(g.subgraphs.len(), .None)
+    let cluster_title_rects: Vec<bdiag_core.scene.Rect> = []
+    for si in 0..g.subgraphs.len() {
+        let b = g.subgraphs[si].bbox
+        if b.w <= 0.0 || b.h <= 0.0 { continue }
+        let cp = bdiag_core.scene.rect_path(b.x, b.y, b.w, b.h, 8.0)
+        let _ = bdiag_core.scene.Scene.add_path(mut sc, move cp, .Some(.Solid(cluster_fill)), .Some(.Solid(cluster_stroke)), bdiag_core.scene.StrokeStyle.dashed(1.2, 5.0, 3.0))
+        if !g.subgraphs[si].title.is_empty() {
+            let tm = bdiag_core.font.FontRegistry.measure_line(fonts, 12.0, g.subgraphs[si].title, true)
+            let run = bdiag_core.font.FontRegistry.shape_run(fonts, font_id, 12.0, b.x + 10.0, b.y + 18.0, .Start, .Bold, g.subgraphs[si].title, stroke_col)
+            let _ = bdiag_core.scene.Scene.add_node(mut sc, .GlyphRun(move run))
+            cluster_title_rects.push(bdiag_core.scene.Rect.new(b.x + 4.0, b.y - 4.0, tm.width + 16.0, 26.0))
+        }
+        // Keep edge labels off dashed subgraph top/bottom/left/right border strips
+        cluster_title_rects.push(bdiag_core.scene.Rect.new(b.x, b.y - 5.0, b.w, 12.0))
+        cluster_title_rects.push(bdiag_core.scene.Rect.new(b.x, b.y + b.h - 6.0, b.w, 12.0))
+        cluster_title_rects.push(bdiag_core.scene.Rect.new(b.x - 4.0, b.y, 8.0, b.h))
+        cluster_title_rects.push(bdiag_core.scene.Rect.new(b.x + b.w - 4.0, b.y, 8.0, b.h))
+        let meta_id = sc.meta.len().to_u32()
+        sg_to_meta[si] = .Some(meta_id)
+        let parent_c: Option<u32> = match g.subgraphs[si].parent {
+            .Some(p) if p.to_u64() < sg_to_meta.len() => sg_to_meta[p.to_u64()]
+            _ => .None
+        }
+        sc.meta.push(bdiag_core.scene.SemanticMeta {
+            id: g.subgraphs[si].id.clone(),
+            role: .Cluster,
+            parent_cluster: parent_c,
+            edge_src_meta: .None,
+            edge_dst_meta: .None,
+            world_bbox: b,
+            edge_segs: [],
+        })
+    }
+
+    // 2. Node SemanticMeta
+    let node_meta_base = sc.meta.len().to_u32()
+    let n_nodes = g.nodes.len()
+    for ni in 0..n_nodes {
+        let nd = g.nodes[ni]
+        let parent_c: Option<u32> = match nd.subgraph {
+            .Some(sg) if sg.to_u64() < sg_to_meta.len() => sg_to_meta[sg.to_u64()]
+            _ => .None
+        }
+        sc.meta.push(bdiag_core.scene.SemanticMeta {
+            id: nd.id.clone(),
+            role: .Node,
+            parent_cluster: parent_c,
+            edge_src_meta: .None,
+            edge_dst_meta: .None,
+            world_bbox: bdiag_core.scene.Rect.new(nd.x, nd.y, nd.width, nd.height),
+            edge_segs: [],
+        })
+    }
+
+    // 3. Orthogonal dummy-routed edges with per-(node, side) port spreading & crossing-free channel track allocation
+    let horiz = g.direction == .LR || g.direction == .RL
+    let n_edges = g.edges.len()
+    let self_loop_counts: Vec<u32> = Vec.filled(n_nodes, 0)
+    let self_loop_seen: Vec<u32> = Vec.filled(n_nodes, 0)
+    let near_ports: Vec<Vec<u64>> = Vec.with_capacity(n_nodes)
+    let far_ports: Vec<Vec<u64>> = Vec.with_capacity(n_nodes)
+    for _ in 0..n_nodes { near_ports.push([]); far_ports.push([]) }
+
+    for ei in 0..n_edges {
+        let e = g.edges[ei]
+        if e.style == .Invisible { continue }
+        let s = e.src.to_u64()
+        let d = e.dst.to_u64()
+        if s >= n_nodes || d >= n_nodes { continue }
+        if s == d {
+            self_loop_counts[s] += 1
+        } else {
+            let going_pos = if horiz { g.nodes[d].x >= g.nodes[s].x } else { g.nodes[d].y >= g.nodes[s].y }
+            if going_pos {
+                far_ports[s].push(ei * 2)
+                near_ports[d].push(ei * 2 + 1)
+            } else {
+                near_ports[s].push(ei * 2)
+                far_ports[d].push(ei * 2 + 1)
+            }
+        }
+    }
+
+    let edge_s_frac: Vec<f32> = Vec.filled(n_edges, 0.5)
+    let edge_d_frac: Vec<f32> = Vec.filled(n_edges, 0.5)
+    let edge_s_deg: Vec<u32> = Vec.filled(n_edges, 0)
+    for u in 0..n_nodes {
+        sort_node_face_ports(g, lnodes.view_of(), chains.view_of(), g.direction, mut near_ports[u], mut edge_s_frac, mut edge_d_frac, mut edge_s_deg)
+        sort_node_face_ports(g, lnodes.view_of(), chains.view_of(), g.direction, mut far_ports[u], mut edge_s_frac, mut edge_d_frac, mut edge_s_deg)
+    }
+
+    // Precompute nested orthogonal track offsets per layer channel (eliminates parallel/antiparallel elbow crossings!)
+    let n_chans = num_layers.to_u64() + 2
+    let chan_neg: Vec<Vec<u64>> = Vec.with_capacity(n_chans)
+    let chan_neg_keys: Vec<Vec<f32>> = Vec.with_capacity(n_chans)
+    let chan_pos: Vec<Vec<u64>> = Vec.with_capacity(n_chans)
+    let chan_pos_keys: Vec<Vec<f32>> = Vec.with_capacity(n_chans)
+    let chan_neg_min: Vec<f32> = Vec.filled(n_chans, 1e9)
+    let chan_neg_max: Vec<f32> = Vec.filled(n_chans, -1e9)
+    let chan_pos_min: Vec<f32> = Vec.filled(n_chans, 1e9)
+    let chan_pos_max: Vec<f32> = Vec.filled(n_chans, -1e9)
+    for _ in 0..n_chans {
+        chan_neg.push([])
+        chan_neg_keys.push([])
+        chan_pos.push([])
+        chan_pos_keys.push([])
+    }
+
+    let edge_step_base: Vec<u64> = Vec.filled(n_edges, 0)
+    let step_tracks: Vec<f32> = []
+    let step_going_pos: Vec<bool> = []
+    for ei in 0..n_edges {
+        let e = g.edges[ei]
+        if e.style == .Invisible { continue }
+        let su = e.src.to_u64()
+        let du = e.dst.to_u64()
+        if su >= n_nodes || du >= n_nodes || su == du { continue }
+        let ch = chains[ei].view_of()
+        if ch.len() < 2 { continue }
+        edge_step_base[ei] = step_tracks.len()
+        let sn = g.nodes[su]
+        let dn = g.nodes[du]
+        let going_pos = if horiz { dn.x >= sn.x } else { dn.y >= sn.y }
+        let eff_s_frac = if !horiz && !going_pos && edge_s_deg[ei] <= 1 && sn.subgraph is .Some(_) && !same_opt_u32(sn.subgraph, dn.subgraph) && edge_s_frac[ei] < 0.72 {
+            0.80
+        } else {
+            edge_s_frac[ei]
+        }
+        let (cur_x, cur_y) = node_port_point(sn, horiz, going_pos, eff_s_frac)
+        for ci in 1..ch.len() {
+            let is_last = ci + 1 == ch.len()
+            let (nx, ny) = if is_last {
+                node_port_point(dn, horiz, !going_pos, edge_d_frac[ei])
+            } else {
+                let dm = lnodes[ch[ci]]
+                if horiz {
+                    (if going_pos { dm.x } else { dm.x + dm.width }, dm.y + dm.height * 0.5)
+                } else {
+                    (dm.x + dm.width * 0.5, if going_pos { dm.y } else { dm.y + dm.height })
+                }
+            }
+            let sid = step_tracks.len()
+            step_tracks.push(0.0)
+            let s_pos = if horiz { nx >= cur_x } else { ny >= cur_y }
+            step_going_pos.push(s_pos)
+            let c0 = if horiz { cur_y } else { cur_x }
+            let c1 = if horiz { ny } else { nx }
+            if bdiag_core.math_det.abs_f32(c1 - c0) >= 1.0 {
+                let la = lnodes[ch[ci - 1]].layer
+                let lb = lnodes[ch[ci]].layer
+                let ch_idx = if la < lb { la.to_u64() } else { lb.to_u64() }
+                if ch_idx < n_chans {
+                    let c_lo = bdiag_core.math_det.min_f32(c0, c1)
+                    let c_hi = bdiag_core.math_det.max_f32(c0, c1)
+                    if c1 < c0 {
+                        chan_neg[ch_idx].push(sid)
+                        chan_neg_keys[ch_idx].push(c0 + c1 * 1e-4 + sid.to_f32() * 1e-7)
+                        if c_lo < chan_neg_min[ch_idx] { chan_neg_min[ch_idx] = c_lo }
+                        if c_hi > chan_neg_max[ch_idx] { chan_neg_max[ch_idx] = c_hi }
+                    } else {
+                        chan_pos[ch_idx].push(sid)
+                        chan_pos_keys[ch_idx].push(-c0 - c1 * 1e-4 + sid.to_f32() * 1e-7)
+                        if c_lo < chan_pos_min[ch_idx] { chan_pos_min[ch_idx] = c_lo }
+                        if c_hi > chan_pos_max[ch_idx] { chan_pos_max[ch_idx] = c_hi }
+                    }
+                }
+            }
+            if !is_last {
+                let dm = lnodes[ch[ci]]
+                if horiz {
+                    cur_x = if going_pos { dm.x + dm.width } else { dm.x }
+                    cur_y = dm.y + dm.height * 0.5
+                } else {
+                    cur_x = dm.x + dm.width * 0.5
+                    cur_y = if going_pos { dm.y + dm.height } else { dm.y }
+                }
+            }
+        }
+    }
+
+    let track_step_pref: f32 = 12.0
+    let max_track_span = rank_gap * 0.68
+    for c in 0..n_chans {
+        let ln = chan_neg[c].len()
+        let lp = chan_pos[c].len()
+        if ln > 1 { merge_sort_layer(mut chan_neg[c], mut chan_neg_keys[c]) }
+        if lp > 1 { merge_sort_layer(mut chan_pos[c], mut chan_pos_keys[c]) }
+        let overlaps = ln > 0 && lp > 0 && chan_neg_min[c] <= chan_pos_max[c] + 4.0 && chan_pos_min[c] <= chan_neg_max[c] + 4.0
+        if overlaps {
+            let tot = ln + lp
+            let eff_step = if tot > 1 { bdiag_core.math_det.min_f32(track_step_pref, max_track_span / (tot - 1).to_f32()) } else { 0.0 }
+            let half = (tot - 1).to_f32() * 0.5
+            for k in 0..ln {
+                let sid = chan_neg[c][k]
+                let off = (k.to_f32() - half) * eff_step
+                step_tracks[sid] = if step_going_pos[sid] { off } else { -off }
+            }
+            for k in 0..lp {
+                let sid = chan_pos[c][k]
+                let off = ((ln + k).to_f32() - half) * eff_step
+                step_tracks[sid] = if step_going_pos[sid] { off } else { -off }
+            }
+        } else {
+            if ln > 1 {
+                let eff_step = bdiag_core.math_det.min_f32(track_step_pref, max_track_span / (ln - 1).to_f32())
+                let half = (ln - 1).to_f32() * 0.5
+                for k in 0..ln {
+                    let sid = chan_neg[c][k]
+                    let off = (k.to_f32() - half) * eff_step
+                    step_tracks[sid] = if step_going_pos[sid] { off } else { -off }
+                }
+            }
+            if lp > 1 {
+                let eff_step = bdiag_core.math_det.min_f32(track_step_pref, max_track_span / (lp - 1).to_f32())
+                let half = (lp - 1).to_f32() * 0.5
+                for k in 0..lp {
+                    let sid = chan_pos[c][k]
+                    let off = (k.to_f32() - half) * eff_step
+                    step_tracks[sid] = if step_going_pos[sid] { off } else { -off }
+                }
+            }
+        }
+    }
+
+    let placed_labels: Vec<bdiag_core.scene.Rect> = []
+    let deferred_labels: Vec<(u64, f32, f32, f32, f32, f32, str)> = []
+    let pending_edge_labels: Vec<(u64, u64, bdiag_core.graph_ir.ArrowKind, bdiag_core.graph_ir.ArrowKind)> = []
+
+    // Pass 3A: Emit ALL edges & record their SemanticMeta segments first so Pass 3B label placement avoids ALL edges
+    for ei in 0..n_edges {
+        let e = g.edges[ei]
+        if e.style == .Invisible { continue }
+        let su = e.src.to_u64()
+        let du = e.dst.to_u64()
+        if su >= n_nodes || du >= n_nodes { continue }
+
+        let sn = g.nodes[su]
+        let dn = g.nodes[du]
+
+        let segs: Vec<bdiag_core.scene.EdgeSeg> = []
+        let pcmds: Vec<bdiag_core.scene.PathCmd> = []
+
+        if su == du {
+            let sl_k = self_loop_seen[su]
+            self_loop_seen[su] = sl_k + 1
+            let sl_total = self_loop_counts[su]
+            let x_right = sn.x + sn.width
+            let y_top = if sl_total <= 1 {
+                bdiag_core.math_det.snap_pt(sn.y + sn.height * 0.30)
+            } else {
+                let t = sl_k.to_f32() / (sl_total - 1).to_f32()
+                let inner_top = sn.y + sn.height * 0.36
+                let outer_top = sn.y + 4.0
+                bdiag_core.math_det.snap_pt(inner_top - t * (inner_top - outer_top))
+            }
+            let y_bot = if sl_total <= 1 {
+                bdiag_core.math_det.snap_pt(sn.y + sn.height * 0.70)
+            } else {
+                let t = sl_k.to_f32() / (sl_total - 1).to_f32()
+                let inner_bot = sn.y + sn.height * 0.64
+                let outer_bot = sn.y + sn.height - 4.0
+                bdiag_core.math_det.snap_pt(inner_bot + t * (outer_bot - inner_bot))
+            }
+            let loop_x = bdiag_core.math_det.snap_pt(x_right + 20.0 + sl_k.to_f32() * 10.0)
+            if loop_x + 16.0 > w { w = bdiag_core.math_det.snap_pt(loop_x + 16.0) }
+            pcmds.push(.MoveTo(x_right, y_top))
+            pcmds.push(.LineTo(loop_x, y_top))
+            pcmds.push(.LineTo(loop_x, y_bot))
+            pcmds.push(.LineTo(x_right, y_bot))
+            segs.push(bdiag_core.scene.EdgeSeg { x0: x_right, y0: y_top, x1: loop_x, y1: y_top })
+            segs.push(bdiag_core.scene.EdgeSeg { x0: loop_x, y0: y_top, x1: loop_x, y1: y_bot })
+            segs.push(bdiag_core.scene.EdgeSeg { x0: loop_x, y0: y_bot, x1: x_right, y1: y_bot })
+        } else {
+            let ch = chains[ei].view_of()
+            let base = edge_step_base[ei]
+            let going_pos = if horiz { dn.x >= sn.x } else { dn.y >= sn.y }
+            let eff_s_frac = if !horiz && !going_pos && edge_s_deg[ei] <= 1 && sn.subgraph is .Some(_) && !same_opt_u32(sn.subgraph, dn.subgraph) && edge_s_frac[ei] < 0.72 {
+                0.80
+            } else {
+                edge_s_frac[ei]
+            }
+
+            let (cur_x, cur_y) = node_port_point(sn, horiz, going_pos, eff_s_frac)
+            pcmds.push(.MoveTo(cur_x, cur_y))
+
+            if ch.len() > 2 {
+                for ci in 1..(ch.len() - 1) {
+                    let dm = lnodes[ch[ci]]
+                    let ent_x = if horiz { if going_pos { dm.x } else { dm.x + dm.width } } else { dm.x + dm.width * 0.5 }
+                    let ent_y = if horiz { dm.y + dm.height * 0.5 } else { if going_pos { dm.y } else { dm.y + dm.height } }
+                    let ext_x = if horiz { if going_pos { dm.x + dm.width } else { dm.x } } else { dm.x + dm.width * 0.5 }
+                    let ext_y = if horiz { dm.y + dm.height * 0.5 } else { if going_pos { dm.y + dm.height } else { dm.y } }
+                    let tr_off = if base + ci - 1 < step_tracks.len() { step_tracks[base + ci - 1] } else { 0.0 }
+                    append_orth_step(mut pcmds, mut segs, cur_x, cur_y, ent_x, ent_y, horiz, tr_off)
+                    if bdiag_core.math_det.abs_f32(ext_x - ent_x) >= 0.5 || bdiag_core.math_det.abs_f32(ext_y - ent_y) >= 0.5 {
+                        pcmds.push(.LineTo(ext_x, ext_y))
+                        segs.push(bdiag_core.scene.EdgeSeg { x0: ent_x, y0: ent_y, x1: ext_x, y1: ext_y })
+                    }
+                    cur_x = ext_x
+                    cur_y = ext_y
+                }
+            }
+
+            let (dst_x, dst_y) = node_port_point(dn, horiz, !going_pos, edge_d_frac[ei])
+            let last_step_idx = if ch.len() >= 2 { base + ch.len() - 2 } else { base }
+            let last_tr_off = if last_step_idx < step_tracks.len() { step_tracks[last_step_idx] } else { 0.0 }
+            append_orth_step(mut pcmds, mut segs, cur_x, cur_y, dst_x, dst_y, horiz, last_tr_off)
+        }
+
+        let st = match e.style {
+            .Dashed => bdiag_core.scene.StrokeStyle.dashed(1.6, 6.0, 4.0)
+            .Thick => bdiag_core.scene.StrokeStyle.solid(3.0)
+            _ => bdiag_core.scene.StrokeStyle.solid(1.6)
+        }
+        let _ = bdiag_core.scene.Scene.add_path(mut sc, move pcmds, .None, .Some(.Solid(edge_col)), move st)
+
+        if segs.len() > 0 {
+            let last = segs[segs.len() - 1]
+            let first = segs[0]
+            let eff_dst_arrow = if e.reversed { e.src_arrow } else { e.dst_arrow }
+            let eff_src_arrow = if e.reversed { e.dst_arrow } else { e.src_arrow }
+            emit_arrowhead(mut sc, last.x0, last.y0, last.x1, last.y1, eff_dst_arrow, edge_col)
+            emit_arrowhead(mut sc, first.x1, first.y1, first.x0, first.y0, eff_src_arrow, edge_col)
+
+            // Emit Class diagram multiplicity labels measured & positioned tightly next to the shaft
+            let eff_src_mult = if e.reversed { e.dst_mult } else { e.src_mult }
+            let eff_dst_mult = if e.reversed { e.src_mult } else { e.dst_mult }
+            if !eff_src_mult.is_empty() {
+                let sm = bdiag_core.font.FontRegistry.measure_line(fonts, 10.5, eff_src_mult, false)
+                let is_vert = bdiag_core.math_det.abs_f32(first.x1 - first.x0) < 1.0
+                let mx = if is_vert {
+                    first.x0 + 7.0
+                } else if first.x1 >= first.x0 {
+                    first.x0 + 12.0
+                } else {
+                    first.x0 - sm.width - 12.0
+                }
+                let my = if is_vert {
+                    if first.y1 >= first.y0 { first.y0 + 14.0 } else { first.y0 - 6.0 }
+                } else {
+                    first.y0 - 7.0
+                }
+                if mx + sm.width + 8.0 > w { w = bdiag_core.math_det.snap_pt(mx + sm.width + 8.0) }
+                let mrun = bdiag_core.font.FontRegistry.shape_run(fonts, font_id, 10.5, mx, my, .Start, .Regular, eff_src_mult, muted_col)
+                let _ = bdiag_core.scene.Scene.add_node(mut sc, .GlyphRun(move mrun))
+            }
+            if !eff_dst_mult.is_empty() {
+                let dm = bdiag_core.font.FontRegistry.measure_line(fonts, 10.5, eff_dst_mult, false)
+                let is_vert = bdiag_core.math_det.abs_f32(last.x1 - last.x0) < 1.0
+                let mx = if is_vert {
+                    last.x1 + 7.0
+                } else if last.x1 >= last.x0 {
+                    last.x1 - dm.width - 12.0
+                } else {
+                    last.x1 + 12.0
+                }
+                let my = if is_vert {
+                    if last.y1 >= last.y0 { last.y1 - 14.0 } else { last.y1 + 14.0 }
+                } else {
+                    last.y1 - 7.0
+                }
+                if mx + dm.width + 8.0 > w { w = bdiag_core.math_det.snap_pt(mx + dm.width + 8.0) }
+                let mrun = bdiag_core.font.FontRegistry.shape_run(fonts, font_id, 10.5, mx, my, .Start, .Regular, eff_dst_mult, muted_col)
+                let _ = bdiag_core.scene.Scene.add_node(mut sc, .GlyphRun(move mrun))
+            }
+
+            let ex0 = first.x0
+            let ey0 = first.y0
+            let ex1 = first.x0
+            let ey1 = first.y0
+            for k in 0..segs.len() {
+                let sg = segs[k]
+                ex0 = bdiag_core.math_det.min_f32(ex0, bdiag_core.math_det.min_f32(sg.x0, sg.x1))
+                ey0 = bdiag_core.math_det.min_f32(ey0, bdiag_core.math_det.min_f32(sg.y0, sg.y1))
+                ex1 = bdiag_core.math_det.max_f32(ex1, bdiag_core.math_det.max_f32(sg.x0, sg.x1))
+                ey1 = bdiag_core.math_det.max_f32(ey1, bdiag_core.math_det.max_f32(sg.y0, sg.y1))
+            }
+            if ex1 + 12.0 > w { w = bdiag_core.math_det.snap_pt(ex1 + 12.0) }
+            if ey1 + 12.0 > h { h = bdiag_core.math_det.snap_pt(ey1 + 12.0) }
+
+            let edge_meta_idx = sc.meta.len()
+            sc.meta.push(bdiag_core.scene.SemanticMeta {
+                id: "edge_$ei",
+                role: .Edge,
+                parent_cluster: .None,
+                edge_src_meta: .Some(node_meta_base + e.src),
+                edge_dst_meta: .Some(node_meta_base + e.dst),
+                world_bbox: bdiag_core.scene.Rect.new(ex0, ey0, ex1 - ex0, ey1 - ey0),
+                edge_segs: move segs,
+            })
+
+            if !e.label.is_empty() {
+                pending_edge_labels.push((ei, edge_meta_idx, eff_src_arrow, eff_dst_arrow))
+            }
+        }
+    }
+
+    // Pass 3B: Place all edge labels with full visibility of ALL other edges' segments
+    for pli in 0..pending_edge_labels.len() {
+        let (ei, own_edge_meta_idx, eff_src_arrow, eff_dst_arrow) = pending_edge_labels[pli]
+        let lbl = g.edges[ei].label
+        let segs = sc.meta[own_edge_meta_idx].edge_segs.view_of()
+        let lm = bdiag_core.font.FontRegistry.measure_line(fonts, 11.5, lbl, false)
+        let lw = lm.width + 10.0
+        let lh = lm.height + 4.0
+        if lw + 16.0 > w { w = bdiag_core.math_det.snap_pt(lw + 16.0) }
+
+        // Rank edge segments by usable length (deprioritizing terminal arrowhead zones slightly)
+        let cand_segs: Vec<u64> = []
+        let cand_keys: Vec<f32> = []
+        let best_si: u64 = segs.len() / 2
+        let best_score: f32 = -1e9
+        for k in 0..segs.len() {
+            let sg = segs[k]
+            let slen = bdiag_core.math_det.abs_f32(sg.x1 - sg.x0) + bdiag_core.math_det.abs_f32(sg.y1 - sg.y0)
+            let pen_dst: f32 = if k + 1 == segs.len() && eff_dst_arrow != .None { 14.0 } else { 0.0 }
+            let pen_src: f32 = if k == 0 && eff_src_arrow != .None { 14.0 } else { 0.0 }
+            let score = slen - pen_dst - pen_src
+            if score > best_score { best_score = score; best_si = k }
+            if slen >= 20.0 {
+                cand_segs.push(k)
+                cand_keys.push(-score)
+            }
+        }
+        if cand_segs.is_empty() {
+            cand_segs.push(best_si)
+            cand_keys.push(-best_score)
+        } else if cand_segs.len() > 1 {
+            merge_sort_layer(mut cand_segs, mut cand_keys)
+        }
+
+        // Compute guaranteed-on-edge fallback from primary segment midpoint (away from arrowhead)
+        let prim_si = cand_segs[0]
+        let prim_sg = segs[prim_si]
+        let prim_ax = (prim_sg.x0 + prim_sg.x1) * 0.5
+        let prim_ay = (prim_sg.y0 + prim_sg.y1) * 0.5
+        if prim_si + 1 == segs.len() && eff_dst_arrow != .None {
+            if bdiag_core.math_det.abs_f32(prim_sg.x1 - prim_sg.x0) >= bdiag_core.math_det.abs_f32(prim_sg.y1 - prim_sg.y0) {
+                if prim_sg.x1 > prim_sg.x0 {
+                    let cap = prim_sg.x1 - lw * 0.5 - 14.0
+                    if prim_ax > cap { prim_ax = bdiag_core.math_det.max_f32(prim_sg.x0, cap) }
+                } else if prim_sg.x1 < prim_sg.x0 {
+                    let cap = prim_sg.x1 + lw * 0.5 + 14.0
+                    if prim_ax < cap { prim_ax = bdiag_core.math_det.min_f32(prim_sg.x0, cap) }
+                }
+            } else if prim_sg.y1 > prim_sg.y0 {
+                let cap = prim_sg.y1 - lh * 0.5 - 12.0
+                if prim_ay > cap { prim_ay = bdiag_core.math_det.max_f32(prim_sg.y0, cap) }
+            } else if prim_sg.y1 < prim_sg.y0 {
+                let cap = prim_sg.y1 + lh * 0.5 + 12.0
+                if prim_ay < cap { prim_ay = bdiag_core.math_det.min_f32(prim_sg.y0, cap) }
+            }
+        }
+        let fallback_x = bdiag_core.math_det.max_f32(6.0, prim_ax - lw * 0.5)
+        let fallback_y = bdiag_core.math_det.max_f32(6.0, prim_ay - lh * 0.5)
+
+        // Multi-segment tight search: Pass 0 avoids nodes+clusters+labels+ALL other edges,
+        // Pass 1 relaxes edges, Pass 2 relaxes cluster strips
+        let t_cands: [f32; 3] = [0.5, 0.32, 0.68]
+        let dy_cands: [f32; 7] = [0.0, 12.0, -12.0, lh + 4.0, -(lh + 4.0), (lh + 4.0) * 1.8, -(lh + 4.0) * 1.8]
+        let dx_cands: [f32; 7] = [0.0, lw * 0.5 + 6.0, -(lw * 0.5 + 6.0), 14.0, -14.0, lw * 0.5 + 16.0, -(lw * 0.5 + 16.0)]
+        let chosen_x = fallback_x
+        let chosen_y = fallback_y
+        let found_clean = false
+
+        for pass in 0..3u64 {
+            if found_clean { break }
+            let check_edges = pass == 0
+            let check_clusters = pass <= 1
+            for csi in 0..cand_segs.len() {
+                if found_clean { break }
+                let sidx = cand_segs[csi]
+                let sg = segs[sidx]
+                let slen = bdiag_core.math_det.abs_f32(sg.x1 - sg.x0) + bdiag_core.math_det.abs_f32(sg.y1 - sg.y0)
+                let n_ts: u64 = if slen >= 36.0 { 3 } else { 1 }
+                for ti in 0..n_ts {
+                    if found_clean { break }
+                    let tv = t_cands[ti]
+                    let ax = sg.x0 + (sg.x1 - sg.x0) * tv
+                    let ay = sg.y0 + (sg.y1 - sg.y0) * tv
+                    let sg_horiz = bdiag_core.math_det.abs_f32(sg.x1 - sg.x0) >= bdiag_core.math_det.abs_f32(sg.y1 - sg.y0)
+                    if sidx + 1 == segs.len() && eff_dst_arrow != .None {
+                        if sg_horiz {
+                            if sg.x1 > sg.x0 {
+                                let cap = sg.x1 - lw * 0.5 - 14.0
+                                if ax > cap { ax = bdiag_core.math_det.max_f32(sg.x0, cap) }
+                            } else if sg.x1 < sg.x0 {
+                                let cap = sg.x1 + lw * 0.5 + 14.0
+                                if ax < cap { ax = bdiag_core.math_det.min_f32(sg.x0, cap) }
+                            }
+                        } else if sg.y1 > sg.y0 {
+                            let cap = sg.y1 - lh * 0.5 - 12.0
+                            if ay > cap { ay = bdiag_core.math_det.max_f32(sg.y0, cap) }
+                        } else if sg.y1 < sg.y0 {
+                            let cap = sg.y1 + lh * 0.5 + 12.0
+                            if ay < cap { ay = bdiag_core.math_det.min_f32(sg.y0, cap) }
+                        }
+                    }
+                    if sidx == 0 && eff_src_arrow != .None {
+                        if sg_horiz {
+                            if sg.x1 > sg.x0 {
+                                let floor_x = sg.x0 + lw * 0.5 + 14.0
+                                if ax < floor_x { ax = bdiag_core.math_det.min_f32(sg.x1, floor_x) }
+                            } else if sg.x1 < sg.x0 {
+                                let cap_x = sg.x0 - lw * 0.5 - 14.0
+                                if ax > cap_x { ax = bdiag_core.math_det.max_f32(sg.x1, cap_x) }
+                            }
+                        } else if sg.y1 > sg.y0 {
+                            let floor_y = sg.y0 + lh * 0.5 + 12.0
+                            if ay < floor_y { ay = bdiag_core.math_det.min_f32(sg.y1, floor_y) }
+                        } else if sg.y1 < sg.y0 {
+                            let cap_y = sg.y0 - lh * 0.5 - 12.0
+                            if ay > cap_y { ay = bdiag_core.math_det.max_f32(sg.y1, cap_y) }
+                        }
+                    }
+                    let base_lx = bdiag_core.math_det.max_f32(6.0, ax - lw * 0.5)
+                    let base_ly = bdiag_core.math_det.max_f32(6.0, ay - lh * 0.5)
+
+                    for o_i in 0..7u64 {
+                        if found_clean { break }
+                        for i_i in 0..7u64 {
+                            let xi = if sg_horiz { o_i } else { i_i }
+                            let yi = if sg_horiz { i_i } else { o_i }
+                            let cand_x = bdiag_core.math_det.max_f32(6.0, base_lx + dx_cands[xi])
+                            let cand_y = bdiag_core.math_det.max_f32(6.0, base_ly + dy_cands[yi])
+                            let cand = bdiag_core.scene.Rect.new(cand_x, cand_y, lw, lh)
+                            let clash_n = for ni in 0..n_nodes {
+                                let nr = bdiag_core.scene.Rect.new(g.nodes[ni].x, g.nodes[ni].y, g.nodes[ni].width, g.nodes[ni].height)
+                                if rects_clash(cand, nr, 2.0) { break true }
+                            } else { false }
+                            let clash_t = if clash_n || !check_clusters { clash_n } else {
+                                for cti in 0..cluster_title_rects.len() {
+                                    if rects_clash(cand, cluster_title_rects[cti], 1.5) { break true }
+                                } else { false }
+                            }
+                            let clash_l = if clash_t { true } else {
+                                for pi in 0..placed_labels.len() {
+                                    if rects_clash(cand, placed_labels[pi], 2.0) { break true }
+                                } else { false }
+                            }
+                            let clash = if clash_l || !check_edges { clash_l } else {
+                                for mi in 0..sc.meta.len() {
+                                    if mi == own_edge_meta_idx || sc.meta[mi].role != .Edge { continue }
+                                    let hit = for ki in 0..sc.meta[mi].edge_segs.len() {
+                                        if rect_hits_seg(cand, sc.meta[mi].edge_segs[ki], 2.0) { break true }
+                                    } else { false }
+                                    if hit { break true }
+                                } else { false }
+                            }
+                            if !clash {
+                                chosen_x = cand_x
+                                chosen_y = cand_y
+                                found_clean = true
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Tight local fallback around primary segment (only avoiding nodes & prior labels);
+        // if still crowded, stay directly ON the edge midpoint (never float below diagram bottom!)
+        if !found_clean {
+            let wide_dy: [f32; 6] = [(lh + 5.0) * 2.4, -(lh + 5.0) * 2.4, (lh + 5.0) * 3.2, -(lh + 5.0) * 3.2, (lh + 5.0) * 4.0, -(lh + 5.0) * 4.0]
+            let wide_dx: [f32; 5] = [0.0, lw * 0.75, -lw * 0.75, lw * 1.25, -lw * 1.25]
+            for xi in 0..5u64 {
+                if found_clean { break }
+                for yi in 0..6u64 {
+                    let cand_x = bdiag_core.math_det.max_f32(6.0, fallback_x + wide_dx[xi])
+                    let cand_y = bdiag_core.math_det.max_f32(6.0, fallback_y + wide_dy[yi])
+                    let cand = bdiag_core.scene.Rect.new(cand_x, cand_y, lw, lh)
+                    let clash_n = for ni in 0..n_nodes {
+                        let nr = bdiag_core.scene.Rect.new(g.nodes[ni].x, g.nodes[ni].y, g.nodes[ni].width, g.nodes[ni].height)
+                        if rects_clash(cand, nr, 1.0) { break true }
+                    } else { false }
+                    let clash_l = if clash_n { true } else {
+                        for pi in 0..placed_labels.len() {
+                            if rects_clash(cand, placed_labels[pi], 1.0) { break true }
+                        } else { false }
+                    }
+                    if !clash_l {
+                        chosen_x = cand_x
+                        chosen_y = cand_y
+                        found_clean = true
+                        break
+                    }
+                }
+            }
+        }
+        if chosen_x + lw + 10.0 > w { w = bdiag_core.math_det.snap_pt(chosen_x + lw + 10.0) }
+        if chosen_y + lh + 10.0 > h { h = bdiag_core.math_det.snap_pt(chosen_y + lh + 10.0) }
+
+        let lrect = bdiag_core.scene.Rect.new(chosen_x, chosen_y, lw, lh)
+        placed_labels.push(lrect)
+        deferred_labels.push((ei, chosen_x, chosen_y, lw, lh, lm.ascent, lbl.clone()))
+    }
+
+    // Emit all edge label pills AFTER all edges & arrowheads so no edge stroke ever cuts through a label pill
+    let label_bg = bdiag_core.scene.Rgba8.rgb(255, 255, 255)
+    for li in 0..deferred_labels.len() {
+        let (ei, lx, ly, lw, lh, lasc, ltxt) = deferred_labels[li]
+        let pill = bdiag_core.scene.rect_path(lx, ly, lw, lh, 4.0)
+        let _ = bdiag_core.scene.Scene.add_path(mut sc, move pill, .Some(.Solid(label_bg)), .Some(.Solid(cluster_stroke)), bdiag_core.scene.StrokeStyle.solid(0.8))
+        let lrun = bdiag_core.font.FontRegistry.shape_run(fonts, font_id, 11.5, lx + 5.0, ly + lasc + 2.0, .Start, .Regular, ltxt, text_col)
+        let _ = bdiag_core.scene.Scene.add_node(mut sc, .GlyphRun(move lrun))
+        sc.meta.push(bdiag_core.scene.SemanticMeta {
+            id: "label_$ei",
+            role: .Label,
+            parent_cluster: .None,
+            edge_src_meta: .None,
+            edge_dst_meta: .None,
+            world_bbox: bdiag_core.scene.Rect.new(lx, ly, lw, lh),
+            edge_segs: [],
+        })
+    }
+
+    // Apply dynamically expanded viewport dimensions so nothing is clipped outside viewBox
+    sc.width = bdiag_core.math_det.snap_pt(w)
+    sc.height = bdiag_core.math_det.snap_pt(h)
+
+    // 4. Emit styled nodes + wrapped labels + compartments
+    for ni in 0..n_nodes {
+        let nd = g.nodes[ni]
+        let nf = nd.fill ?? fill_col
+        let ns = nd.stroke ?? stroke_col
+        let nt = nd.text_color ?? text_col
+        match nd.shape {
+            .StartDot => {
+                let cp = bdiag_core.scene.circle_path(nd.x + nd.width * 0.5, nd.y + nd.height * 0.5, 9.0)
+                let _ = bdiag_core.scene.Scene.add_path(mut sc, move cp, .Some(.Solid(text_col)), .None, bdiag_core.scene.StrokeStyle.solid(1.0))
+                continue
+            }
+            .EndDot => {
+                let outer = bdiag_core.scene.circle_path(nd.x + nd.width * 0.5, nd.y + nd.height * 0.5, 11.0)
+                let inner = bdiag_core.scene.circle_path(nd.x + nd.width * 0.5, nd.y + nd.height * 0.5, 6.5)
+                let _ = bdiag_core.scene.Scene.add_path(mut sc, move outer, .Some(.Solid(bg)), .Some(.Solid(text_col)), bdiag_core.scene.StrokeStyle.solid(1.8))
+                let _ = bdiag_core.scene.Scene.add_path(mut sc, move inner, .Some(.Solid(text_col)), .None, bdiag_core.scene.StrokeStyle.solid(1.0))
+                continue
+            }
+            .ForkBar => {
+                let bar = bdiag_core.scene.rect_path(nd.x, nd.y, nd.width, nd.height, 3.0)
+                let _ = bdiag_core.scene.Scene.add_path(mut sc, move bar, .Some(.Solid(text_col)), .None, bdiag_core.scene.StrokeStyle.solid(1.0))
+                continue
+            }
+            .Diamond => {
+                let dp = bdiag_core.scene.diamond_path(nd.x, nd.y, nd.width, nd.height)
+                let _ = bdiag_core.scene.Scene.add_path(mut sc, move dp, .Some(.Solid(nf)), .Some(.Solid(ns)), bdiag_core.scene.StrokeStyle.solid(1.6))
+            }
+            .Hexagon => {
+                let hp = bdiag_core.scene.hexagon_path(nd.x, nd.y, nd.width, nd.height)
+                let _ = bdiag_core.scene.Scene.add_path(mut sc, move hp, .Some(.Solid(nf)), .Some(.Solid(ns)), bdiag_core.scene.StrokeStyle.solid(1.6))
+            }
+            .Cylinder => {
+                let ry = bdiag_core.math_det.min_f32(9.0, nd.height * 0.18)
+                let body = bdiag_core.scene.cylinder_body_path(nd.x, nd.y, nd.width, nd.height, ry)
+                let rim = bdiag_core.scene.cylinder_rim_path(nd.x, nd.y, nd.width, ry)
+                let _ = bdiag_core.scene.Scene.add_path(mut sc, move body, .Some(.Solid(nf)), .Some(.Solid(ns)), bdiag_core.scene.StrokeStyle.solid(1.6))
+                let _ = bdiag_core.scene.Scene.add_path(mut sc, move rim, .None, .Some(.Solid(ns)), bdiag_core.scene.StrokeStyle.solid(1.3))
+            }
+            .Asymmetric => {
+                let ap = bdiag_core.scene.asymmetric_path(nd.x, nd.y, nd.width, nd.height)
+                let _ = bdiag_core.scene.Scene.add_path(mut sc, move ap, .Some(.Solid(nf)), .Some(.Solid(ns)), bdiag_core.scene.StrokeStyle.solid(1.6))
+            }
+            .Parallelogram => {
+                let skew: f32 = 12.0
+                let pp: Vec<bdiag_core.scene.PathCmd> = [
+                    .MoveTo(nd.x + skew, nd.y), .LineTo(nd.x + nd.width, nd.y),
+                    .LineTo(nd.x + nd.width - skew, nd.y + nd.height), .LineTo(nd.x, nd.y + nd.height), .Close,
+                ]
+                let _ = bdiag_core.scene.Scene.add_path(mut sc, move pp, .Some(.Solid(nf)), .Some(.Solid(ns)), bdiag_core.scene.StrokeStyle.solid(1.6))
+            }
+            .ParallelogramAlt => {
+                let skew: f32 = 12.0
+                let pp: Vec<bdiag_core.scene.PathCmd> = [
+                    .MoveTo(nd.x, nd.y), .LineTo(nd.x + nd.width - skew, nd.y),
+                    .LineTo(nd.x + nd.width, nd.y + nd.height), .LineTo(nd.x + skew, nd.y + nd.height), .Close,
+                ]
+                let _ = bdiag_core.scene.Scene.add_path(mut sc, move pp, .Some(.Solid(nf)), .Some(.Solid(ns)), bdiag_core.scene.StrokeStyle.solid(1.6))
+            }
+            .Trapezoid => {
+                let skew: f32 = 12.0
+                let tp: Vec<bdiag_core.scene.PathCmd> = [
+                    .MoveTo(nd.x + skew, nd.y), .LineTo(nd.x + nd.width - skew, nd.y),
+                    .LineTo(nd.x + nd.width, nd.y + nd.height), .LineTo(nd.x, nd.y + nd.height), .Close,
+                ]
+                let _ = bdiag_core.scene.Scene.add_path(mut sc, move tp, .Some(.Solid(nf)), .Some(.Solid(ns)), bdiag_core.scene.StrokeStyle.solid(1.6))
+            }
+            .Circle => {
+                let cp = bdiag_core.scene.circle_path(nd.x + nd.width * 0.5, nd.y + nd.height * 0.5, nd.width * 0.5)
+                let _ = bdiag_core.scene.Scene.add_path(mut sc, move cp, .Some(.Solid(nf)), .Some(.Solid(ns)), bdiag_core.scene.StrokeStyle.solid(1.6))
+            }
+            .DoubleCircle => {
+                let outer = bdiag_core.scene.circle_path(nd.x + nd.width * 0.5, nd.y + nd.height * 0.5, nd.width * 0.5)
+                let inner = bdiag_core.scene.circle_path(nd.x + nd.width * 0.5, nd.y + nd.height * 0.5, nd.width * 0.5 - 4.0)
+                let _ = bdiag_core.scene.Scene.add_path(mut sc, move outer, .Some(.Solid(nf)), .Some(.Solid(ns)), bdiag_core.scene.StrokeStyle.solid(1.6))
+                let _ = bdiag_core.scene.Scene.add_path(mut sc, move inner, .None, .Some(.Solid(ns)), bdiag_core.scene.StrokeStyle.solid(1.2))
+            }
+            .Stadium => {
+                let sp = bdiag_core.scene.rect_path(nd.x, nd.y, nd.width, nd.height, nd.height * 0.5)
+                let _ = bdiag_core.scene.Scene.add_path(mut sc, move sp, .Some(.Solid(nf)), .Some(.Solid(ns)), bdiag_core.scene.StrokeStyle.solid(1.6))
+            }
+            .Rounded => {
+                let rp = bdiag_core.scene.rect_path(nd.x, nd.y, nd.width, nd.height, 8.0)
+                let _ = bdiag_core.scene.Scene.add_path(mut sc, move rp, .Some(.Solid(nf)), .Some(.Solid(ns)), bdiag_core.scene.StrokeStyle.solid(1.6))
+            }
+            .Subroutine => {
+                let rp = bdiag_core.scene.rect_path(nd.x, nd.y, nd.width, nd.height, 2.0)
+                let _ = bdiag_core.scene.Scene.add_path(mut sc, move rp, .Some(.Solid(nf)), .Some(.Solid(ns)), bdiag_core.scene.StrokeStyle.solid(1.6))
+                let bars: Vec<bdiag_core.scene.PathCmd> = [
+                    .MoveTo(nd.x + 8.0, nd.y), .LineTo(nd.x + 8.0, nd.y + nd.height),
+                    .MoveTo(nd.x + nd.width - 8.0, nd.y), .LineTo(nd.x + nd.width - 8.0, nd.y + nd.height),
+                ]
+                let _ = bdiag_core.scene.Scene.add_path(mut sc, move bars, .None, .Some(.Solid(ns)), bdiag_core.scene.StrokeStyle.solid(1.2))
+            }
+            _ => {
+                let rp = bdiag_core.scene.rect_path(nd.x, nd.y, nd.width, nd.height, 4.0)
+                let _ = bdiag_core.scene.Scene.add_path(mut sc, move rp, .Some(.Solid(nf)), .Some(.Solid(ns)), bdiag_core.scene.StrokeStyle.solid(1.6))
+            }
+        }
+
+        let is_box = nd.shape == .ClassBox || nd.shape == .ErTable
+        let has_compartments = nd.extra_lines.len() > 0 || nd.method_lines.len() > 0
+        let wrap = bdiag_core.font.FontRegistry.measure_wrap(fonts, 13.0, nd.label, 220.0, is_box)
+        let stereo_h: f32 = if nd.stereotype.is_empty() { 0.0 } else { 15.0 }
+        let header_h = wrap.total_height + stereo_h + 16.0
+        let cyl_off: f32 = if nd.shape == .Cylinder { 6.0 } else { 0.0 }
+
+        let text_start_y = if has_compartments {
+            nd.y + 18.0 + stereo_h
+        } else {
+            nd.y + cyl_off + (nd.height - cyl_off - wrap.total_height) * 0.5 + 11.0 + stereo_h * 0.5
+        }
+
+        if !nd.stereotype.is_empty() {
+            let sm = bdiag_core.font.FontRegistry.measure_line(fonts, 10.5, nd.stereotype, false)
+            let srun = bdiag_core.font.FontRegistry.shape_run(fonts, font_id, 10.5, nd.x + (nd.width - sm.width) * 0.5, nd.y + 14.0, .Start, .Italic, nd.stereotype, muted_col)
+            let _ = bdiag_core.scene.Scene.add_node(mut sc, .GlyphRun(move srun))
+        }
+
+        let lbl_style: bdiag_core.font.FontStyle = if is_box { .Bold } else { .Regular }
+        for li in 0..wrap.lines.len() {
+            let line = wrap.lines[li]
+            let lw = wrap.widths[li]
+            let tx = nd.x + (nd.width - lw) * 0.5
+            let ty = text_start_y + li.to_f32() * wrap.line_height
+            let run = bdiag_core.font.FontRegistry.shape_run(fonts, font_id, 13.0, tx, ty, .Start, lbl_style, line, nt)
+            let _ = bdiag_core.scene.Scene.add_node(mut sc, .GlyphRun(move run))
+        }
+
+        // Render extra_lines (Class fields, ER attributes, AND State descriptions!) + method_lines compartment
+        if has_compartments {
+            let cur_div_y = nd.y + header_h
+            if nd.extra_lines.len() > 0 {
+                let div: Vec<bdiag_core.scene.PathCmd> = [.MoveTo(nd.x, cur_div_y), .LineTo(nd.x + nd.width, cur_div_y)]
+                let _ = bdiag_core.scene.Scene.add_path(mut sc, move div, .None, .Some(.Solid(ns)), bdiag_core.scene.StrokeStyle.solid(1.1))
+                for ei in 0..nd.extra_lines.len() {
+                    let ty = cur_div_y + 15.0 + ei.to_f32() * 16.0
+                    let run = bdiag_core.font.FontRegistry.shape_run(fonts, font_id, 11.5, nd.x + 10.0, ty, .Start, .Regular, nd.extra_lines[ei], nt)
+                    let _ = bdiag_core.scene.Scene.add_node(mut sc, .GlyphRun(move run))
+                }
+                cur_div_y += 12.0 + nd.extra_lines.len().to_f32() * 16.0
+            }
+            if nd.method_lines.len() > 0 {
+                let mdiv: Vec<bdiag_core.scene.PathCmd> = [.MoveTo(nd.x, cur_div_y), .LineTo(nd.x + nd.width, cur_div_y)]
+                let _ = bdiag_core.scene.Scene.add_path(mut sc, move mdiv, .None, .Some(.Solid(ns)), bdiag_core.scene.StrokeStyle.solid(1.1))
+                for mi in 0..nd.method_lines.len() {
+                    let ty = cur_div_y + 15.0 + mi.to_f32() * 16.0
+                    let run = bdiag_core.font.FontRegistry.shape_run(fonts, font_id, 11.5, nd.x + 10.0, ty, .Start, .Regular, nd.method_lines[mi], nt)
+                    let _ = bdiag_core.scene.Scene.add_node(mut sc, .GlyphRun(move run))
+                }
+            }
+        }
+    }
+
+    sc
+}
